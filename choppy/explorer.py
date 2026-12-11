@@ -2,7 +2,8 @@
 
 A notebook widget, ipywidgets around one plotly FigureWidget, that edits the live objects.
 Each shown condition is a block of the figure:
-- its row minima, as Condition.plot_rows draws them;
+- its row minima, as Condition.plot_rows draws them -- or, for a local condition, how far
+  each position reaches at its ceiling, as OverlapProfile.plot_reach draws it;
 - its thresholds and area;
 - the bounds of its relaxed versions, over the starts they apply to;
 - below these, lanes with the level's candidates and the gaps between them.
@@ -58,6 +59,12 @@ INK, INK2, MUTED = "#0b0b0b", "#52514e", "#898781"
 SCORE, OPT, AREA = "#2a78d6", "#008300", "#eb6834"
 RELAXED = ("#e87ba4", "#eda100", "#1baf7a")
 CRITICAL = "#d03b3b"  # gaps and errors, always with a label
+# A local condition's block draws reach rather than a score, at up to three ceilings: SCORE
+# for the one it carries, LOOSER a level up and STRICTER a level down -- the same blue,
+# green and red as OverlapProfile.plot_reach. Both reused hues are free in such a block: a
+# local condition has no opt_val, and the only other CRITICAL is the gap wash, which sits in
+# the lanes strip under a label of its own.
+STRICTER, LOOSER = CRITICAL, OPT
 FONT = "system-ui, -apple-system, 'Segoe UI', sans-serif"
 LANES = ("pass", "relaxed", "manual")  # the candidate lanes, top to bottom
 MARGIN_LEFT, MARGIN_RIGHT = 72, 12
@@ -217,8 +224,15 @@ def _legend(k: int) -> str:
     return "legend" if k == 0 else f"legend{k + 1}"
 
 
-def _block_layout(geo: _Geometry, k: int, name: str) -> dict:
-    """The axes and the legend of block k; its x axes follow the first block's."""
+def _block_layout(geo: _Geometry, k: int, name: str, ytitle: str = "score",
+                  zeroline: bool = False, xtitle: str = "overlap start",
+                  yrange: list[float] | None = None) -> dict:
+    """The axes and the legend of block k; its x axes follow the first block's.
+
+    A local condition's block carries reach in bases rather than a score, so it names its y
+    axis differently, keeps the zero line its two sides hang off, and is given a y range
+    (autorange otherwise) with room above the points for the legend to sit in.
+    """
     sx, sy, lx, ly = _axes(k)
     ticks = dict(size=10, color=MUTED)
     x = dict(domain=[0, 1], showgrid=True, gridcolor=GRID, gridwidth=1, zeroline=False,
@@ -227,11 +241,13 @@ def _block_layout(geo: _Geometry, k: int, name: str) -> dict:
     last = k == geo.n - 1
     return {
         _key(sx): dict(x, anchor=sy, showticklabels=False, **({} if k == 0 else {"matches": "x"})),
-        _key(sy): dict(domain=geo.score(k), anchor=sx, gridcolor=GRID, gridwidth=1, zeroline=False,
+        _key(sy): dict(domain=geo.score(k), anchor=sx, gridcolor=GRID, gridwidth=1,
+                       zeroline=zeroline, zerolinecolor=AXIS, zerolinewidth=1,
                        showline=True, linecolor=AXIS, ticks="", tickfont=ticks, automargin=False,
-                       title=dict(text="score", font=dict(size=10, color=MUTED), standoff=6)),
+                       title=dict(text=ytitle, font=dict(size=10, color=MUTED), standoff=6),
+                       **({} if yrange is None else {"range": yrange})),
         _key(lx): dict(x, anchor=ly, matches="x", showticklabels=True,
-                       **({"title": dict(text=f"overlap start (bp) · {name} level",
+                       **({"title": dict(text=f"{xtitle} (bp) · {name} level",
                                          font=dict(size=11, color=INK2), standoff=4)} if last else {})),
         _key(ly): dict(domain=geo.lanes(k), anchor=lx, range=[-0.6, 2.6], fixedrange=True,
                        tickmode="array", tickvals=[2, 1, 0], ticktext=list(LANES), showgrid=False,
@@ -298,7 +314,12 @@ class _ConditionPanel:
                 field_.value = format_value(getattr(c, name))
         finally:
             self._syncing = False
-        kinds = [k for k, on in (("constraint", c.is_constraint), ("objective", c.is_objective)) if on]
+        # a local condition reads a profile, which gives a range and not a score: only
+        # max_val, how many violations it tolerates, means anything there
+        for name in ("min_val", "opt_val"):
+            self.fields[name].disabled = c.is_local
+        kinds = [k for k, on in (("local", c.is_local), ("constraint", c.is_constraint),
+                                 ("objective", c.is_objective)) if on]
         self.title.value = (
             f"<b>[{self.index}] {html.escape(c.label)}</b> "
             f"<span style='color:{MUTED}'>{' · '.join(kinds)}</span><br>"
@@ -324,10 +345,17 @@ class _ConditionPanel:
             rows.append(widgets.HBox([remove, text]))
         self.relaxed_list.children = rows or [widgets.HTML("<i>none</i>")]
         self.relaxed.set_title(0, f"Relaxed ({len(c.relaxed)})")
-        for w in (*self.new.values(), self.add):
-            w.disabled = not c.is_constraint
-        self.relaxed_note.value = ("" if c.is_constraint else
-                                   "<i>only a constraint (min_val and/or max_val) can be relaxed</i>")
+        for name, w in self.new.items():
+            w.disabled = not c.is_constraint or (c.is_local and name == "min_val")
+        self.add.disabled = not c.is_constraint
+        if not c.is_constraint:
+            self.relaxed_note.value = "<i>only a constraint (min_val and/or max_val) can be relaxed</i>"
+        elif c.is_local:
+            self.relaxed_note.value = ("<i>a local condition has no min_val, and its relaxed "
+                                       "versions are not plotted: one with a ceiling a step up "
+                                       "is the looser cloud already drawn</i>")
+        else:
+            self.relaxed_note.value = ""
 
     def say(self, error: str | None = None, warned=(), info: str | None = None) -> None:
         self.message.value = _notice(error, warned, info)
@@ -434,7 +462,7 @@ class LevelExplorer:
         """The positions in level.conditions of the conditions show names."""
         conditions = self.level.conditions
         if show is None:
-            return list(range(min(DEFAULT_SHOWN, len(conditions))))
+            return list(range(len(conditions)))[:DEFAULT_SHOWN]
         if isinstance(show, (int, str)):
             show = [show]
         picked = []
@@ -488,14 +516,24 @@ class LevelExplorer:
                                   autoexpand=False),
                       font=dict(family=FONT, size=11, color=INK2), hovermode="closest",
                       dragmode="zoom", showlegend=True, hoverlabel=dict(font_size=11))
-        for k in range(geo.n):
-            layout.update(_block_layout(geo, k, self.name))
+        local = [self.level.conditions[i].is_local for i in self._blocks]
+        # the x axis is shared, and a local block counts profiled positions rather than
+        # overlap starts; both are offsets into the sequence, so one neutral name serves
+        xtitle = "position in the sequence" if any(local) else "overlap start"
+        for k, i in enumerate(self._blocks):
+            # reach saturates at +/- max_range, so the block is scaled to that once rather
+            # than left to autorange, with a strip above the top band for the legend
+            span = self.level.conditions[i].scorer.max_range if local[k] else None
+            layout.update(_block_layout(geo, k, self.name, xtitle=xtitle,
+                                        ytitle="reach (bp)" if local[k] else "score",
+                                        zeroline=local[k],
+                                        yrange=None if span is None else [-1.12 * span, 1.5 * span]))
         layout["xaxis"]["range"] = self._x_range
 
         fig = go.FigureWidget(layout=layout)
         traces = []
         for k, i in enumerate(self._blocks):
-            traces.append(self._score_trace(k, i))
+            traces += self._score_traces(k, i)
             traces += self._light_traces(k, i)
             traces += self._lane_traces(k, i)
         with fig.batch_update():
@@ -506,26 +544,76 @@ class LevelExplorer:
         self.figure_box.children = [fig]
         self.panels.children = [self._spacer] + [self.panel(i).widget for i in self._blocks]
 
-    def _score_trace(self, k: int, i: int):
+    def _score_traces(self, k: int, i: int) -> list:
+        """What block k plots: a local condition's reach, every other one's row minima."""
+        c = self.level.conditions[i]
+        if c.is_local:
+            return self._reach_traces(k, i)
         if i not in self._minima:  # the maps never change, so neither do the minima
-            self._minima[i] = self.level.conditions[i].row_minima()
+            self._minima[i] = c.row_minima()
         minima = self._minima[i]
         sx, sy, _, _ = _axes(k)
-        return go.Scattergl(
+        return [go.Scattergl(
             x=np.arange(len(minima), dtype=np.int32), y=minima, mode="markers", name="min score",
             marker=dict(size=4, color=SCORE), xaxis=sx, yaxis=sy, legend=_legend(k),
             hovertemplate="start %{x:,}<br>min score %{y:.4g}<extra></extra>",
             meta=dict(block=i, kind="score"),
-        )
+        )]
+
+    def _reach_traces(self, k: int, i: int) -> list:
+        """How far each position reaches under local condition i: forward above the zero
+        line, back below it, with one level either way in fainter points of their own
+        colour -- the picture OverlapProfile.plot_reach draws, trace for trace.
+
+        The relaxed versions are not drawn, as they are not in plot_reach: each has a
+        ceiling of its own, and a version one step up is already the looser cloud.
+        """
+        c = self.level.conditions[i]
+        profile = c.profile
+        sx, sy, _, _ = _axes(k)
+        x = np.arange(profile.n_positions, dtype=np.int32)
+        both = np.concatenate([x, x])  # every position twice, once on each side
+
+        def cloud(reach, color, size, opacity, label):
+            back, forward = reach
+            return go.Scattergl(
+                x=both, y=np.concatenate([forward, back]), mode="markers", name=label,
+                marker=dict(size=size, color=color), opacity=opacity,
+                xaxis=sx, yaxis=sy, legend=_legend(k),
+                hovertemplate="position %{x:,}<br>reach %{y:,} bp<extra></extra>",
+                meta=dict(block=i, kind="score"),
+            )
+
+        main = profile.reach(c.upper)
+        traces = [cloud(main, SCORE, 4, 1.0, f"max_val = {c.upper:g}")]
+        for step, which, color in ((-1, "stricter", STRICTER), (1, "looser", LOOSER)):
+            other = c.upper + step
+            if other < 0:
+                continue
+            neighbour = profile.reach(other)
+            if np.array_equal(neighbour, main):
+                continue  # this level bounds nothing the main one does not
+            traces.append(cloud(neighbour, color, 3, 0.55, f"max_val = {other:g} ({which})"))
+        return traces
 
     def _light_traces(self, k: int, i: int) -> list:
-        """The threshold lines of condition i and the bounds of its relaxed versions."""
+        """The threshold lines of condition i and the bounds of its relaxed versions.
+
+        A local condition has no threshold to draw at a height -- its max_val is a count of
+        violations, not a score -- so it gets the two edges its reach saturates at instead.
+        """
         c = self.level.conditions[i]
         sx, sy, _, _ = _axes(k)
         common = dict(xaxis=sx, yaxis=sy, legend=_legend(k), hoverinfo="skip",
                       meta=dict(block=i, kind="light"))
         traces = []
         x = [-0.5, self.level.grid.shape[0] - 0.5]
+        if c.is_local:
+            span = c.scorer.max_range
+            return [go.Scatter(x=x, y=[edge] * 2, mode="lines", showlegend=edge > 0,
+                               name=f"max_range = {span:,}",
+                               line=dict(color=MUTED, width=1, dash="dash"), **common)
+                    for edge in (span, -span)]
         for name, value, color, dash in (("min_val", c.min_val, INK2, "dash"),
                                          ("max_val", c.max_val, INK2, "dashdot"),
                                          ("opt_val", c.opt_val, OPT, "dot")):
@@ -644,12 +732,17 @@ class LevelExplorer:
         self.fig.layout.annotations = self._annotations()
 
     def _redraw_block(self, i: int) -> None:
-        """Draw condition i's thresholds, relaxed bounds and area again."""
+        """Draw condition i's thresholds, relaxed bounds and area again -- and, for a local
+        condition, its reach too: that is drawn at the ceiling, which an edit can move."""
         if self.fig is None or i not in self._blocks:
             return
-        new = self._light_traces(self._blocks.index(i), i)
+        k = self._blocks.index(i)
+        local = self.level.conditions[i].is_local
+        kinds = {"light", "score"} if local else {"light"}
+        new = (self._score_traces(k, i) if local else []) + self._light_traces(k, i)
         with self.fig.batch_update():
-            self.fig.data = [t for t in self.fig.data if (t.meta["block"], t.meta["kind"]) != (i, "light")]
+            self.fig.data = [t for t in self.fig.data
+                             if not (t.meta["block"] == i and t.meta["kind"] in kinds)]
             if new:
                 self.fig.add_traces(new)
             self._relayout()
@@ -722,7 +815,8 @@ class LevelExplorer:
             self.checks.append(box)
         for i, box in enumerate(self.checks):
             c = conditions[i]
-            box.description = f"[{i}] {c.label}" + ("" if c.is_constraint else " (objective)")
+            note = " (local)" if c.is_local else "" if c.is_constraint else " (objective)"
+            box.description = f"[{i}] {c.label}" + note
         self.checklist.children = self.checks or [widgets.HTML("<i>no conditions on this level</i>")]
 
     def _sync_min_step(self) -> None:

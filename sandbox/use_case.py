@@ -7,7 +7,7 @@ from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
 from choppy.constraints import (BackgroundKmers, BGHomology, BoundaryMotif,
-                               Condition, SelfHomology)
+                               Condition, LocalHomology, SelfHomology)
 from choppy.fragmentor import Fragmentor, GapError, NoAssemblyError
 
 # %%
@@ -145,3 +145,103 @@ f.segment_overlaps.min_step = 10
 
 # %%
 f.explore(show=["self", "gc3", "bg"], a=13000, b=20000)
+# %% [markdown]
+# Local conditions: a rule that gives an overlap a range instead of a score
+#
+# A fragment junction has to be unique inside the segment it is assembled in, not across
+# the whole sequence. That is a local question -- not "how repetitive is this overlap" but
+# "how far either way can a fragment reach before one of the overlap's k-mers turns up
+# again" -- and the answer is a range, not a number. A profiler answers it, and Condition
+# builds a LocalCondition when it is handed one instead of a scorer.
+
+# %%
+local_hom = Condition(
+    LocalHomology(max_range=f.max_segment_len,  # a fragment sits anywhere in a segment
+                  kmer=15, include_reverse=True),
+    max_val=0,          # tolerate no copy of any of the overlap's 15-mers within the range
+    name="local",
+)
+f.add_condition(local_hom, fragment=True)
+print(type(local_hom).__name__, "| is_local:", local_hom.is_local)
+print("the shared store now holds", f.maps)
+
+# %%
+# Levels are not declared up front: max_val = m is answered by level m + 1, and the
+# profile builds that level the first time something asks for it and keeps it. The sort
+# it grows from is done once, so a deeper level is two appended rows, not a rebuild.
+print("levels built:", local_hom.profile.levels)                  # nothing yet
+
+back, forward = local_hom.profile.reach(local_hom.max_val)        # reads level 1
+room = forward - back + local_hom.scorer.kmer                     # each range's width
+print(f"after reading max_val = 0: {local_hom.profile.levels}")
+print(f"{int((room < f.max_fragment_len).sum())} positions have no room for a "
+      f"{f.max_fragment_len} bp fragment; the worst has {int(room.min())} bp")
+
+local_hom.max_val = 1         # tolerate one copy: the second one now bounds the range
+local_hom.profile.reach(local_hom.max_val)
+print(f"after reading max_val = 1: {local_hom.profile.levels}"
+      f" | still one profile in the store: {len(f.maps)}")
+local_hom.max_val = 0
+
+# %%
+# The profile is read per position: how far back and forward it reaches before a copy
+# shows up. Flat at +/- max_range where nothing is in reach, dipping towards 0 where a
+# copy closes in -- and a dip on both sides at once is a position no fragment fits around.
+local_hom.plot_rows()                      # the whole sequence
+local_hom.plot_rows(a=15000, b=16500)      # the most repetitive stretch, zoomed in
+
+# Read the first plot against the GapError further up: the band of dips the profile finds
+# is the same stretch the segment level could not cross, (14764, 18386), reached here from
+# an independent direction -- local repeats rather than a whole-sequence score.
+
+# The fainter points are one level either way: what tolerating one more or one fewer copy
+# would give. Asking for them is what grows the profile by a level.
+local_hom.profile.plot_reach(1, a=15000, b=16500)
+print("levels after plotting max_val = 1 with its neighbours:", local_hom.profile.levels)
+
+# %%
+# An overlap is feasible when its range leaves room for a shortest fragment on either
+# side: the fragment ending on it and the one starting on it both have to fit.
+penalties = local_hom.feasible(f.min_fragment_len)
+print(f"{int(np.isinf(penalties).sum()):,} of {penalties.size:,} potential fragment "
+      f"overlaps are forbidden by the local rule")
+
+cand = f.generate_candidates(fragment=True)
+clip = local_hom.scorer.max_range
+bounded = ((cand.range_start[1:-1] > np.maximum(cand.starts[1:-1] - clip, 0))
+           | (cand.range_end[1:-1] < np.minimum(cand.ends[1:-1] + clip, len(seq))))
+print(f"{cand.n_overlaps:,} fragment candidates, {int(bounded.sum()):,} of them bounded by "
+      f"a real copy rather than just by max_range")
+
+# Every candidate carries the range its local conditions left it: what a fragment using
+# that junction has to fit inside. Nothing reads it yet -- chop still assembles on the
+# lengths and the penalties alone -- so this is what the next step will build on.
+i = int(np.argmin(cand.range_end - cand.range_start))
+print(f"tightest: [{cand.starts[i]}, {cand.ends[i]}) is usable only within "
+      f"[{cand.range_start[i]}, {cand.range_end[i]})")
+
+# %%
+# The area and the relaxed machinery are the inherited ones. A higher ceiling is the
+# looser rule, so add_relaxed's "no lower than the main one" already means "looser", and
+# a candidate admitted only by the relaxed version carries that version's wider range.
+rid = local_hom.add_relaxed(max_val=2, extra_penalty=0.5, start=15000, end=16500)
+relaxed = f.generate_candidates(fragment=True)
+regained = set(relaxed) - set(cand)
+print(f"relaxed version {rid} over [15000, 16500) brings back {len(regained)} junctions")
+penalty_of = dict(zip(zip(relaxed.starts.tolist(), relaxed.ends.tolist()),
+                      relaxed.extra_penalty.tolist()))
+print("each carrying its extra penalty:", sorted({penalty_of[p] for p in regained}))
+local_hom.remove_relaxed(rid)
+
+# %%
+# A local condition plots beside the map ones: it draws its reach rather than a score, in
+# the same sequence coordinates, so the shared x axis still lines up.
+f.add_condition(Condition(BoundaryMotif(motif="[GC]{2}"), max_val=0.0, name="gc2"),
+                fragment=True)
+f.plot_rows(fragment=True, a=15000, b=16500)
+
+# The explorer draws the same thing interactively: the local block carries the reach, its
+# zero line and its +/- max_range edges, with the neighbouring ceilings in their own
+# colours. Edit max_val in its panel and the cloud is redrawn at the new ceiling; min_val
+# and opt_val are greyed out, since a profile has no score to compare them against.
+f.explore(fragment=True, show=["local", "gc2"], a=15000, b=16500)

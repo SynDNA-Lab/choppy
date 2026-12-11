@@ -63,12 +63,69 @@ hashable, so equal scorers share one map.
 - `_fill(seq, grid, values)` *(abstract)*: writes the stored scores (0 the best end, or
   the low end for two-sided quantities) and returns `(offset, scale)`.
 
+### `AbstractProfiler` (frozen ABC)
+
+The build half of a *local* condition: where a scorer gives a score per overlap, a
+profiler gives a **range** per position — how far the assembly can reach before the rule
+breaks. Holds only map-shaping parameters and is hashable, so equal profilers share one
+profile. Field: `max_range`.
+
+- `build_profile(seq, grid)`: an **empty** `OverlapProfile` carrying `_prepare(seq)`. No
+  level is built until one is read.
+- `level_of(max_val)`: the level that answers a threshold — `max_val + 1` here, since a
+  level is a count of violations and the range ends where the next one takes the count
+  past `max_val`. The one hook a continuous-scored profiler would override.
+- `n_positions(seq_len)` / `unit` *(abstract property)*: how many positions are profiled
+  and how far one reaches (`kmer`), which `OverlapProfile` needs to aggregate per cell.
+- `_prepare(seq)` *(abstract)*: the one-off work every level reuses.
+- `_level_boundaries(state, level)` *(abstract)*: `(lo, hi)` per position as absolute
+  positions, the whole sequence where there is no violation at that level. `max_range` is
+  **not** applied here — it is measured from an overlap's own edges.
+
+### `OverlapProfile` (dataclass)
+
+One profiler's ranges over a grid: the local counterpart of `OverlapMap`. Fields:
+`profiler`, `grid`, `state`, `rows` (`{level: (lo, hi)}`), `cells` (per-level cell cache).
+
+- `levels`: the levels built so far. They are grown on demand, never declared, so a
+  profile holds exactly the levels its conditions have asked for.
+- `ensure(level)`: builds the missing rows. Each is one shifted comparison over the sort
+  in `state`, so growth never re-does the expensive part. A level whose row equals the one
+  below found no further violation anywhere, so every deeper level reuses that row.
+- `positions(max_val)` / `cell_ranges(max_val)`: the range per position, or per grid cell.
+  A cell's range is the intersection of the ranges of the positions its overlap holds (a
+  running max of `lo` and min of `hi` along the length axis, as `KmerHomology._fill`
+  accumulates its worst score), then `max_range` either way **measured from the overlap's
+  own edges**. An overlap too short to hold a whole position keeps the whole sequence.
+  Note that `hi` therefore *grows* with the overlap length, while the intersection alone
+  would only shrink.
+- `n_positions`: how many positions are profiled (`seq_len - unit + 1`).
+- `reach(max_val, a, b)`: `(back, forward)` per position — the slack on each side of the
+  position's own span, bounded by `max_range` exactly as `cell_ranges` bounds an overlap,
+  so it is the range of a window holding that one position. `back <= 0 <= forward`.
+- `plot_reach(max_val, a, b, ax, neighbours, label)`: the two-sided picture — forward above
+  the axis, back below it, flat at ±`max_range` where nothing bounds a position and dipping
+  towards 0 where a violation closes in; a dip on **both** sides at once is a position no
+  fragment can be built around. `neighbours` adds, fainter, what one level either way would
+  give — green for the looser `max_val + 1`, red for the stricter `max_val - 1`, against the
+  main level's blue — skipping a level that bounds nothing the main one does not. The legend
+  goes in one strip above the points (`_reach_legend`), since the bands leave the middle of
+  the plot, where the dips are, as the only place `loc="best"` would pick.
+- `view(grid)`: the same `rows` object on a sub-grid, so a level built through either
+  profile is in hand for both; `cells` belongs to the grid and is not shared.
+
 ### `Condition` (dataclass, `eq=False`)
 
-A scorer plus thresholds. Fields: `scorer`, `min_val`, `max_val`, `opt_val`, `start` /
-`end` (the area it applies to), `name`, `relaxed` (a tuple of `Relaxed`), `map` (set by
-`bind`), `version`.
+A scorer plus thresholds. Fields: `scorer` (a scorer **or** a profiler), `min_val`,
+`max_val`, `opt_val`, `start` / `end` (the area it applies to), `name`, `relaxed` (a tuple
+of `Relaxed`), `map` (set by `bind`; an `OverlapProfile` for a local condition),
+`version`.
 
+- `__new__`: a `Condition` handed a profiler is built as a `LocalCondition`, so a user
+  writes `Condition(...)` either way and the local behaviour lives in one subclass instead
+  of in branches through every method here. `scorer` has a default because `copy` and
+  `pickle` call `__new__` with no arguments.
+- `is_local`: `False` here, `True` on `LocalCondition`.
 - `__post_init__`: validates the thresholds, then sets `version` on the instance. That
   marks the end of construction.
 - `_check_thresholds(...)` *(static)*: at least one threshold must be set; no NaN
@@ -84,11 +141,13 @@ A scorer plus thresholds. Fields: `scorer`, `min_val`, `max_val`, `opt_val`, `st
   when unset, so internal code compares without `None` checks.
 - `is_constraint`: `min_val` or `max_val` is set.
 - `is_objective`: `opt_val` is set.
-- `bind(overlap_map)`: attaches the map once. Called by `Overlaps.add_condition`.
-- `feasible()`: penalty per overlap: 0 where `lower <= value <= upper` or outside the
+- `bind(overlap_map)`: attaches the map, or the profile, once. Called by
+  `Overlaps.add_condition`.
+- `feasible(min_edge_len=None)`: penalty per overlap: 0 where `lower <= value <= upper` or outside the
   area, otherwise the smallest `extra_penalty` of a relaxed version it passes (inside
   that version's area), `inf` if none. NaN fails every comparison. All 0 for a
-  non-constraint.
+  non-constraint. `min_edge_len` is ignored here — it is in the signature so a level can
+  call `feasible` on any constraint, local or not.
 - `add_relaxed(min_val, max_val, extra_penalty, start, end)`: adds a looser version
   (floor no higher, ceiling no lower) with a non-negative penalty, over the main area or
   a part of it (a local relaxation). A bound left `None` follows the main one; an area
@@ -111,16 +170,51 @@ A scorer plus thresholds. Fields: `scorer`, `min_val`, `max_val`, `opt_val`, `st
 - `plot_rows(a, b, ax)`: scatter of `row_minima`, with the thresholds, the area wash and
   the relaxed bounds.
 
+### `LocalCondition(Condition)`
+
+A profiler plus a ceiling, built by `Condition.__new__`. Only `max_val` — how many
+violations an overlap may carry — and it must be a whole non-negative count; `min_val`
+(a minimum required distance) and `opt_val` (which would need a score) are refused. Adds
+no fields, so it inherits `Condition.__init__` and the whole area/relaxed machinery: a
+higher `max_val` widens the range, so `add_relaxed`'s existing "no lower than main" rule
+already means "looser".
+
+- `profile`: the bound `OverlapProfile` — the same object as `map`, under the fitting name.
+- `_check_thresholds` / `_check_level`: the rules above. A `staticmethod` override, picked
+  up because both call sites go through `self`.
+- `add_relaxed(...)`: requires `max_val` (left `None` it would follow the main one and
+  change nothing) and refuses `min_val`.
+- `_fits(lo, hi, min_edge_len)`: the cells whose range leaves room for a segment or
+  fragment of `min_edge_len` on **either** side — the fragment ending on the overlap and
+  the one starting on it both have to fit.
+- `applied_ranges(min_edge_len)`: `(penalties, lo, hi)`. The penalties are as
+  `Condition.feasible` gives them; the range is the one of the version that *admitted* the
+  overlap, since an overlap admitted only by a relaxed ceiling is usable over that wider
+  range. An overlap outside the area, **or forbidden**, claims no range and reports the
+  whole sequence.
+- `feasible(min_edge_len)`: the penalties of `applied_ranges`; `min_edge_len` is required.
+- `row_minima`: raises — there is no score per overlap. `applied_ranges` gives the ranges
+  and `profile.reach` how far each position reaches.
+- `plot_rows(a, b, ax)`: `profile.plot_reach` at this condition's ceiling, with the area
+  shaded, so a local condition drops into `Overlaps.plot_rows` beside the map ones (same
+  sequence coordinates, so the shared x axis lines up). `b` is clamped to the last profiled
+  position. The relaxed versions are not drawn: each has a ceiling of its own.
+
 ### `MapStore`
 
-A cache of one map per scorer over one shared grid.
+A cache of one map per scorer, and one profile per profiler, over one shared grid. The two
+share a store because a condition takes either and does not care which it got.
 
 - `__init__(seq, grid)`: stores the sequence and grid, with
-  `_maps: dict[AbstractScorer, OverlapMap]`.
+  `_maps: dict[AbstractScorer, OverlapMap]` and
+  `_profiles: dict[AbstractProfiler, OverlapProfile]`.
 - `get(scorer)`: builds the map on first use with `scorer.build_map` and makes it
-  read-only.
+  read-only, or the profile with `profiler.build_profile`. Profile rows are **not** frozen:
+  a profile is built empty and grows as conditions ask for deeper levels, and every reader
+  shares that growth on purpose.
 - `view(scorer, grid)`: `get(scorer).view(grid)`. Called by `Overlaps.add_condition`.
-- `__contains__`, `__len__`, `__repr__`: the usual container methods.
+- `__contains__`, `__len__`, `__repr__`: the usual container methods, counting maps and
+  profiles together.
 
 ### `BackgroundKmers` (dataclass)
 
@@ -169,6 +263,22 @@ Overlap opens and closes on a motif. Field: `motif="GC"`.
   scores 0 if a match starts at the overlap start and one ends at the overlap end,
   otherwise 1.
 
+### `LocalHomology(AbstractProfiler)`
+
+How far an overlap reaches before one of its k-mers turns up again. Fields: `kmer=15`,
+`include_reverse=True`, plus `max_range`. The profiled positions are the k-mer starts, and
+level *n* is the *n*-th nearest copy on each side.
+
+- `_prepare(seq)`: one stable `argsort` of the **canonical** k-mer codes (the smaller of a
+  k-mer's own code and its reverse complement's, so two positions share a key exactly when
+  one carries the other's k-mer or its reverse complement; a palindrome is one entry of its
+  group, not a copy of itself). Every level reuses it.
+- `_level_boundaries(state, n)`: compares that order with itself shifted by `n` — matching
+  keys `n` ranks apart are the *n*-th previous and next copy. The range of a position is
+  `[p + 1, q + kmer - 1)`, so it may hold up to `kmer - 1` bases of a copy but never a
+  whole one. Copies are found wherever they are; `max_range` bounds the range of an
+  overlap, not the search.
+
 *(`PolyX` is commented out and marked TODO.)*
 
 ---
@@ -186,19 +296,27 @@ Raised by `Fragmentor.chop` when no chain of overlaps spans the sequence.
 
 ### `Candidates`
 
-Sorted parallel arrays of candidate overlaps: `starts`, `ends` and `extra_penalty`, all
-read-only. They always include the sentinels `(0, 0)` and `(seq_len, seq_len)`.
+Sorted parallel arrays of candidate overlaps: `starts`, `ends`, `extra_penalty`, and
+`range_start` / `range_end`, all read-only. They always include the sentinels `(0, 0)` and
+`(seq_len, seq_len)`.
 
-- `__init__(seq_len, starts, ends, extra_penalty)`: sets up the sentinels, then calls
-  `add`.
+`range_start` / `range_end` are the stretch the candidate stays usable in, as the local
+conditions left it: a fragment or segment using the overlap has to lie inside
+`[range_start, range_end)`. The default, and what a hand-added overlap gets, is the whole
+sequence, which constrains nothing. **Nothing reads it yet** — `chop` still assembles on
+the lengths and the penalties alone.
+
+- `__init__(seq_len, starts, ends, extra_penalty, range_start, range_end)`: sets up the
+  sentinels, then calls `add`.
 - `_freeze(arr)` *(static)*: makes an array read-only.
 - `_pairs(starts, ends)`: checks and converts the input of `add` and `remove` (real
   overlaps only, so never a sentinel). `_keys(starts, ends)`: one int per pair.
-- `add(starts, ends, extra_penalty, skip_duplicates)`: validates, concatenates,
-  lexsorts, and removes duplicate `(start, end)` pairs. It keeps the oldest one, or the
-  newest when `skip_duplicates=False`.
-- `remove(starts, ends, missing_ok)`: drops those pairs; an absent one raises `KeyError`
-  (nothing removed) unless `missing_ok`.
+  `_column(value, name, shape, dtype)`: one value per candidate, from a scalar or one each.
+- `add(starts, ends, extra_penalty, range_start, range_end, skip_duplicates)`: validates,
+  concatenates, lexsorts **every field together**, and removes duplicate `(start, end)`
+  pairs. It keeps the oldest one, or the newest when `skip_duplicates=False`.
+- `remove(starts, ends, missing_ok)`: drops those pairs from every field; an absent one
+  raises `KeyError` (nothing removed) unless `missing_ok`.
 - `__len__`: count including the sentinels.
 - `n_overlaps`: count of real overlaps (without the sentinels).
 - `__iter__`: `(start, end)` pairs as plain ints.
@@ -224,21 +342,27 @@ they were built from, and the generation's `own` candidates before the manual me
 - `add_condition(condition)`: enforces a unique name (several conditions may share a scorer), then
   calls `condition.bind(maps.view(scorer, grid))`.
 - `get_condition(name)`: looks up a condition by name.
-- `feasible_penalties()`: sum of `feasible()` over all constraints (`inf` = forbidden).
+- `feasible_penalties(min_edge_len=None)`: sum of `feasible()` over all constraints
+  (`inf` = forbidden). `min_edge_len` is needed only by a local constraint, which raises
+  without it.
+- `_penalties_and_ranges(min_edge_len)`: those penalties plus the range every overlap is
+  left with — the **intersection** of the local constraints' ranges (`lo = max`,
+  `hi = min`), the whole sequence when there are none.
 - `_thin(penalties)`: greedily, smallest penalty first, keeps a feasible cell and sets
   its neighbours within `min_step` (Manhattan distance in start/end, both directions) to
   `inf`.
-- `generate_candidates(min_edge_len)`: feasible penalties, `inf` outside
+- `generate_candidates(min_edge_len)`: `_penalties_and_ranges`, `inf` outside
   `grid.edge_mask`, then `_thin`, then `grid.overlap`, then `Candidates` with the
-  penalties as `extra_penalty` (the generation's own), then `_with_manual` merges in
-  `manual` (manual overlaps win). Records `_generated`.
+  penalties as `extra_penalty` and the intersected ranges (the generation's own), then
+  `_with_manual` merges in `manual` (manual overlaps win). Records `_generated`.
 - `_with_manual(own)`: a copy of `own` with `manual` merged in (arrays shared until `add`).
 - `_generation_state()`: `min_step` and the `(condition, version)` pairs, used for staleness.
 - `candidates_stale`: true if there are no candidates, or if they were generated and
   the conditions or `min_step` have changed since. Candidates assigned directly are never
   stale.
-- `add_candidates(starts, ends, extra_penalty)`: adds to `manual` and to the current
-  `candidates`.
+- `add_candidates(starts, ends, extra_penalty, range_start, range_end)`: adds to `manual`
+  and to the current `candidates`. The range defaults to the whole sequence: a hand-added
+  overlap is the user's call, not the local conditions'.
 - `remove_candidates(starts, ends)`: drops hand-added overlaps from `manual` (`KeyError`
   for any other) and from the current candidates, which are rebuilt from the generation's
   own plus the remaining manual ones, so a generated candidate a manual one had replaced
@@ -249,7 +373,8 @@ they were built from, and the generation's `own` candidates before the manual me
 - `gap_lengths()`: `closes - opens`.
 - `plot_gap_lengths(min_gap_len, ax)`: histogram of the gap lengths.
 - `plot_rows(indices, a, b)`: stacked subplots, one `Condition.plot_rows` per selected
-  condition.
+  condition, local ones included — they draw their reach rather than a score, over the same
+  sequence coordinates, so the shared x axis still lines up.
 - `get_gapped_regions(min_gap_len)`: the `(open, close)` regions with length ≥ the
   threshold.
 
@@ -277,7 +402,9 @@ Fields: `grid` (the union of both levels' overlap ranges), `maps` (a shared
 - `_level(fragment)`: returns the segment or fragment `Overlaps`, raising if there's no
   fragment level.
 - `add_condition(condition, fragment)` / `get_condition(name, fragment)`: delegate to
-  `_level`.
+  `_level`. A local condition on the fragment level warns when its `max_range` is below
+  `max_segment_len`: a fragment can sit anywhere in a segment, so the rest of that segment
+  would go unexamined.
 - `_lengths(fragment)`: `(min_len, max_len)` of the segments or fragments.
 - `generate_candidates(fragment)`: `level.generate_candidates(min_len)`.
 - `_current_candidates(fragment)`: regenerates first if `candidates_stale`.
@@ -285,8 +412,8 @@ Fields: `grid` (the union of both levels' overlap ranges), `maps` (a shared
   (`plot_gap_lengths` makes sure the candidates are current first).
 - `gap_check(fragment, min_gap_len)`: uses `get_gapped_regions` with threshold
   `max_len + 1` (or `min_gap_len`) and raises `GapError` with the gaps.
-- `add_candidates(..., fragment)` / `remove_candidates(..., fragment)`: delegate to the
-  level.
+- `add_candidates(starts, ends, extra_penalty, range_start, range_end, fragment)` /
+  `remove_candidates(..., fragment)`: delegate to the level.
 - `explore(fragment, show, a, b, row_height)`: the interactive explorer of the level, a
   `LevelExplorer` (imported lazily: it needs the `gui` extra).
 - `chop()`: runs `gap_check` on both levels, then `_shortest_path` over the segment
@@ -317,7 +444,7 @@ anywidget); importing the module without it raises an `ImportError` naming the e
 | `describe_relaxed(r)` | One line for a relaxed version: id, bounds it sets, penalty, area. |
 | `_attempt(action)` | Runs an edit, catching what a refused one raises and recording warnings. |
 | `_Geometry` | Pixel layout of the blocks: each condition gets `row_height` px (title strip, score panel, gap, lanes, tick space), so the fixed-height panels stay level with them. |
-| `_axes(k)` / `_key` / `_legend(k)` / `_block_layout` | Axis and legend names of block `k`, and its layout (x axes matched to the first). |
+| `_axes(k)` / `_key` / `_legend(k)` / `_block_layout` | Axis and legend names of block `k`, and its layout (x axes matched to the first). `_block_layout` takes `ytitle`, `zeroline`, `xtitle` and `yrange`, which a local block sets differently. |
 
 ### `LevelExplorer`
 
@@ -325,16 +452,29 @@ anywidget); importing the module without it raises an `ImportError` naming the e
 (min_len, max_len) of segments or fragments: `min_len` for `generate_candidates`, `max_len`
 for the gaps. It displays as its `widget` through `_repr_mimebundle_`.
 
-- One figure, with a block per ticked condition. Each block has a score trace (`row_minima`,
-  WebGL, cached per condition), light traces (threshold lines and relaxed bounds over
-  `relaxed_rows`, each with an `#id` label) and lane traces (`pass` / `relaxed` /
-  `manual` runs, plus gap hover targets). The shapes are the area washes and the gap washes
-  from `get_gapped_regions(max_len + 1)`; the annotations are the block titles and a
-  stale / no-candidates note. Each trace carries `meta = {block, kind}`, so `_redraw_block`
-  and `_redraw_candidates` replace only what changed. `_rebuild` keeps the current zoom.
+- One figure, with a block per ticked condition. Each block has score traces
+  (`_score_traces`: `row_minima`, WebGL, cached per condition), light traces (threshold
+  lines and relaxed bounds over `relaxed_rows`, each with an `#id` label) and lane traces
+  (`pass` / `relaxed` / `manual` runs, plus gap hover targets). The shapes are the area
+  washes and the gap washes from `get_gapped_regions(max_len + 1)`; the annotations are the
+  block titles and a stale / no-candidates note. Each trace carries `meta = {block, kind}`,
+  so `_redraw_block` and `_redraw_candidates` replace only what changed. `_rebuild` keeps
+  the current zoom.
+- **A local condition's block** draws reach instead (`_reach_traces`, the plotly twin of
+  `OverlapProfile.plot_reach`): forward above the zero line and back below it, at the
+  condition's ceiling in `SCORE` with the levels either way in fainter `STRICTER` /
+  `LOOSER`, a level that bounds nothing new left out. Its light traces are the two dashed
+  `± max_range` edges rather than threshold lines, since a local `max_val` is a count of
+  violations and not a height; its y axis is "reach (bp)", keeps its zero line and is scaled
+  to `± max_range` with room above for the legend; and the shared x axis is renamed "position
+  in the sequence", which is what both kinds of block measure along. The relaxed versions are
+  not drawn, exactly as in `LocalCondition.plot_rows`. Since the picture is drawn *at* the
+  ceiling, `_redraw_block` replaces a local block's score traces as well as its light ones.
 - `_ConditionPanel`: one per shown condition, fixed at `row_height`. Its fields go through
   one `Condition.update` call (`_apply_thresholds`); its relaxed section lists the versions
-  with remove buttons and has an add form (`_add_relaxed` / `_remove_relaxed`).
+  with remove buttons and has an add form (`_add_relaxed` / `_remove_relaxed`). On a local
+  condition the `min_val` and `opt_val` fields (and the relaxed form's `min_val`) are
+  disabled, the title is marked "local", and the relaxed note says why none is plotted.
 - Toolbar: `checks` (scrolling checklist, `show_all` / `show_none`), `min_step`
   (`_on_min_step`), `regenerate` (`_on_regenerate`), the add-candidate fields and
   `add_candidate` (`_on_add_candidate`), the `manual` list with remove buttons
@@ -356,15 +496,19 @@ Fragmentor
  └─ fragment_overlaps: Overlaps(maps=maps) | None                  │
         ├─ grid: OverlapGrid (own range; must fit maps.grid.slices)│
         ├─ conditions: [Condition] ── bind(maps.view(scorer, grid))┘
-        │        └─ scorer: AbstractScorer ── build_map → OverlapMap (cached in MapStore)
-        │                 ├─ BoundaryMotif
-        │                 └─ KmerHomology ─┬─ BGHomology ── BackgroundKmers (from fasta/npz)
-        │                                  └─ SelfHomology ── BackgroundKmers.from_seqs
+        │        ├─ scorer: AbstractScorer ── build_map → OverlapMap (cached in MapStore)
+        │        │         ├─ BoundaryMotif
+        │        │         └─ KmerHomology ─┬─ BGHomology ── BackgroundKmers (from fasta/npz)
+        │        │                          └─ SelfHomology ── BackgroundKmers.from_seqs
+        │        └─ [LocalCondition, built by Condition.__new__ from a profiler]
+        │                 └─ profiler: AbstractProfiler ── build_profile → OverlapProfile
+        │                            └─ LocalHomology        (cached in MapStore, grows by level)
         ├─ manual: Candidates (hand-added, merged into every generation; remove_candidates)
-        └─ candidates: Candidates  ← generate_candidates (feasible_penalties, edge_mask → _thin)
+        └─ candidates: Candidates  ← generate_candidates (_penalties_and_ranges, edge_mask → _thin)
 
 Fragmentor.explore(fragment) ── LevelExplorer(level, lengths)
-        ├─ reads: conditions (row_minima, thresholds, relaxed, area_rows), candidates,
+        ├─ reads: conditions (row_minima or profile.reach, thresholds, relaxed, area_rows),
+        │         candidates,
         │         manual, candidates_stale, get_gapped_regions
         └─ edits: Condition.update / add_relaxed / remove_relaxed, Overlaps.min_step,
                   generate_candidates (button only), add_candidates / remove_candidates
@@ -376,6 +520,17 @@ Fragmentor.explore(fragment) ── LevelExplorer(level, lengths)
   Each level reads it through a zero-copy `OverlapMap.view`, cut down with
   `OverlapGrid.slices`. Equal scorers get the same map because scorers are frozen and
   hashed by their parameters.
+- **Profile sharing and growth:** a profiler's profile is kept in the same `MapStore` and
+  shared the same way, but it is built *empty*. Its per-position rows do not depend on the
+  overlap lengths, so every view shares the same `rows` object; reading a threshold builds
+  the level it needs (`level_of(max_val)` = `max_val + 1`) and keeps it, so the levels in
+  hand are exactly the ones some condition has asked for, for both levels at once. Growth
+  reuses the one sort in `state`, so a deeper level is two appended rows, not a rebuild.
+- **Local constraints:** a `LocalCondition` has no score per overlap, only a range. An
+  overlap passes when its range leaves room for a shortest segment or fragment on either
+  side, so `feasible` needs that length, which `generate_candidates` already has;
+  `feasible_penalties` passes it down and intersects the ranges, and each candidate carries
+  the result in `range_start` / `range_end`. Nothing consumes the range yet.
 - **Staleness:** `Condition.update` and threshold assignments bump `version`.
   `Overlaps._generation_state` (`min_step` plus the condition versions) is compared with the
   state saved at generation, and `Fragmentor._current_candidates` regenerates when they
@@ -389,6 +544,7 @@ Fragmentor.explore(fragment) ── LevelExplorer(level, lengths)
   segment candidates → `_walk_back` → `Assembly`. Failures raise `GapError` or
   `NoAssemblyError`.
 - **Fragments today:** the fragment level is generated and gap-checked, but `chop` only
-  builds the path over the segment candidates. `extra_penalty` (relaxed constraints and
+  builds the path over the segment candidates, and it ignores the candidate ranges, so a
+  local condition currently shapes which overlaps are candidates but not how they chain. `extra_penalty` (relaxed constraints and
   hand-added overlaps) is added to the path cost; `objectives` are stored but not yet
   used (see the TODO in `_thin`).

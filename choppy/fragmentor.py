@@ -31,6 +31,13 @@ class Candidates:
     outside; every change goes through add, which re-sorts all fields together, or remove,
     which drops entries from all of them at once.
 
+    range_start and range_end are the stretch of the sequence the candidate stays usable
+    in, as the local conditions left it (see LocalCondition): a fragment or segment using
+    this overlap has to lie inside [range_start, range_end). The whole sequence, the
+    default, constrains nothing, and that is what an overlap added by hand and every
+    candidate of a level without a local condition gets. Nothing reads the range yet; chop
+    still assembles on the lengths and the penalties alone.
+
     The first and last entries are always the zero-length sentinels (0, 0) and
     (seq_len, seq_len) marking the sequence edges, so the stretches before the first real
     overlap and after the last one are ordinary gaps, and there is at least one gap even
@@ -38,12 +45,15 @@ class Candidates:
     0 <= start < end <= seq_len.
     """
 
-    def __init__(self, seq_len: int, starts=(), ends=(), extra_penalty=0.0):
+    def __init__(self, seq_len: int, starts=(), ends=(), extra_penalty=0.0,
+                 range_start=None, range_end=None):
         self.seq_len = seq_len
         self.starts = self._freeze(np.array([0, seq_len], dtype=np.int64))
         self.ends = self._freeze(np.array([0, seq_len], dtype=np.int64))
         self.extra_penalty = self._freeze(np.zeros(2, dtype=np.float64))
-        self.add(starts, ends, extra_penalty)
+        self.range_start = self._freeze(np.zeros(2, dtype=np.int64))
+        self.range_end = self._freeze(np.full(2, seq_len, dtype=np.int64))
+        self.add(starts, ends, extra_penalty, range_start, range_end)
 
     @staticmethod
     def _freeze(arr: np.ndarray) -> np.ndarray:
@@ -64,36 +74,48 @@ class Candidates:
             raise ValueError(f"Every candidate needs 0 <= start < end <= seq_len ({self.seq_len})")
         return new_starts, new_ends
 
+    def _column(self, value, name: str, shape: tuple, dtype) -> np.ndarray:
+        """One value per candidate, from a scalar for all of them or one each."""
+        try:
+            return np.broadcast_to(np.asarray(value, dtype=dtype), shape)
+        except ValueError:
+            raise ValueError(
+                f"{name} must be a scalar or have {shape[0]} values, "
+                f"got shape {np.shape(value)}"
+            ) from None
+
     def _keys(self, starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
         """One int per (start, end), equal exactly where both are."""
         return starts * (self.seq_len + 1) + ends
 
-    def add(self, starts, ends, extra_penalty=0.0, skip_duplicates: bool = True) -> None:
+    def add(self, starts, ends, extra_penalty=0.0, range_start=None, range_end=None,
+            skip_duplicates: bool = True) -> None:
         """Add candidates, keeping the order by start, then end.
 
-        starts and ends are ints or array-likes of equal length; extra_penalty is a scalar
-        for all of them or one value each. A candidate whose (start, end) is already
-        present is ignored if skip_duplicates, otherwise its penalty replaces the stored
-        one. Repeats within the added batch follow the same rule in the order given.
+        starts and ends are ints or array-likes of equal length; extra_penalty,
+        range_start and range_end are a scalar for all of them or one value each, and the
+        ranges default to the whole sequence. A candidate whose (start, end) is already
+        present is ignored if skip_duplicates, otherwise its penalty and range replace the
+        stored ones. Repeats within the added batch follow the same rule in the order given.
         """
         new_starts, new_ends = self._pairs(starts, ends)
-        try:
-            new_penalty = np.broadcast_to(np.asarray(extra_penalty, dtype=np.float64),
-                                          new_starts.shape)
-        except ValueError:
-            raise ValueError(
-                f"extra_penalty must be a scalar or have {len(new_starts)} values, "
-                f"got shape {np.shape(extra_penalty)}"
-            ) from None
+        new_penalty = self._column(extra_penalty, "extra_penalty", new_starts.shape, np.float64)
+        new_lo = self._column(0 if range_start is None else range_start,
+                              "range_start", new_starts.shape, np.int64)
+        new_hi = self._column(self.seq_len if range_end is None else range_end,
+                              "range_end", new_starts.shape, np.int64)
 
         starts = np.concatenate((self.starts, new_starts))
         ends = np.concatenate((self.ends, new_ends))
         penalty = np.concatenate((self.extra_penalty, new_penalty))
+        range_lo = np.concatenate((self.range_start, new_lo))
+        range_hi = np.concatenate((self.range_end, new_hi))
 
         # lexsort is stable: among equal (start, end), stored entries come first, then the
         # new ones in the order given, so "first of a run" is the oldest, "last" the newest
         order = np.lexsort((ends, starts))
         starts, ends, penalty = starts[order], ends[order], penalty[order]
+        range_lo, range_hi = range_lo[order], range_hi[order]
 
         repeat = (starts[1:] == starts[:-1]) & (ends[1:] == ends[:-1])
         keep = np.ones(len(starts), dtype=bool)
@@ -105,6 +127,8 @@ class Candidates:
         self.starts = self._freeze(starts[keep])
         self.ends = self._freeze(ends[keep])
         self.extra_penalty = self._freeze(penalty[keep])
+        self.range_start = self._freeze(range_lo[keep])
+        self.range_end = self._freeze(range_hi[keep])
 
     def remove(self, starts, ends, missing_ok: bool = False) -> None:
         """Remove the candidates at (start, end), given as for add.
@@ -125,6 +149,8 @@ class Candidates:
         self.starts = self._freeze(self.starts[keep])
         self.ends = self._freeze(self.ends[keep])
         self.extra_penalty = self._freeze(self.extra_penalty[keep])
+        self.range_start = self._freeze(self.range_start[keep])
+        self.range_end = self._freeze(self.range_end[keep])
 
     def __len__(self) -> int:
         """The number of entries, the two sentinels included."""
@@ -240,14 +266,36 @@ class Overlaps:
         names = [c.name for c in self.conditions if c.name is not None]
         raise KeyError(f"No condition named {name!r} on this level; named ones: {names}")
 
-    def feasible_penalties(self) -> np.ndarray:
+    def feasible_penalties(self, min_edge_len: int | None = None) -> np.ndarray:
         """Extra penalty of each overlap under all constraints: the sum of their
         feasible() penalties, so 0 where every constraint passes outright, the relaxed
-        penalties added up where some pass only relaxed, and inf where any forbids it."""
+        penalties added up where some pass only relaxed, and inf where any forbids it.
+
+        min_edge_len is the shortest segment or fragment of the level. Only a local
+        constraint needs it (see LocalCondition.feasible); without one it is ignored.
+        """
+        return self._penalties_and_ranges(min_edge_len)[0]
+
+    def _penalties_and_ranges(self, min_edge_len: int | None = None
+                              ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The penalties of feasible_penalties, plus the range every overlap is left with.
+
+        The range is the intersection of the ranges of the local constraints: the stretch
+        in which all of them keep the overlap usable. With no local constraint it is the
+        whole sequence, which constrains nothing.
+        """
         penalties = np.zeros(self.shape, dtype=float)
+        lo = np.zeros(self.shape, dtype=np.int64)
+        hi = np.full(self.shape, self.grid.seq_len, dtype=np.int64)
         for constraint in self.constraints:
-            penalties += constraint.feasible()
-        return penalties
+            if constraint.is_local:
+                own, own_lo, own_hi = constraint.applied_ranges(min_edge_len)
+                penalties += own
+                np.maximum(lo, own_lo, out=lo)
+                np.minimum(hi, own_hi, out=hi)
+            else:
+                penalties += constraint.feasible()
+        return penalties, lo, hi
 
     def _thin(self, penalties: np.ndarray) -> np.ndarray:
         """Thin the feasible overlaps (finite penalties) to avoid excessive candidates.
@@ -284,14 +332,18 @@ class Overlaps:
         """Potential overlaps, sorted by start then end, between the two edge sentinels:
         the feasible ones, with the extra penalty of the relaxed constraints they pass, and
         every overlap added by hand, with its own (it replaces a generated one at the same
-        start and end)."""
-        penalties = self.feasible_penalties()
+        start and end).
+
+        Each candidate also carries the range the local conditions leave it, the whole
+        sequence when there are none (see Candidates and LocalCondition)."""
+        penalties, lo, hi = self._penalties_and_ranges(min_edge_len)
         penalties[~self.grid.edge_mask(min_edge_len)] = np.inf
         penalties = self._thin(penalties)
 
         rows, cols = np.nonzero(~np.isinf(penalties))
         starts, ends = self.grid.overlap(rows, cols)
-        own = Candidates(len(self.seq), starts, ends, penalties[rows, cols])
+        own = Candidates(len(self.seq), starts, ends, penalties[rows, cols],
+                         lo[rows, cols], hi[rows, cols])
         candidates = self._with_manual(own)
 
         self.candidates = candidates
@@ -304,7 +356,8 @@ class Overlaps:
         merged = copy.copy(own)  # the arrays are read-only and add replaces them, so sharing is safe
         m = self.manual
         if m.n_overlaps:
-            merged.add(m.starts[1:-1], m.ends[1:-1], m.extra_penalty[1:-1], skip_duplicates=False)
+            merged.add(m.starts[1:-1], m.ends[1:-1], m.extra_penalty[1:-1],
+                       m.range_start[1:-1], m.range_end[1:-1], skip_duplicates=False)
         return merged
 
     def _generation_state(self) -> tuple:
@@ -327,17 +380,22 @@ class Overlaps:
             return False
         return self._generated.state != self._generation_state()
 
-    def add_candidates(self, starts, ends, extra_penalty=0.0) -> None:
+    def add_candidates(self, starts, ends, extra_penalty=0.0,
+                       range_start=None, range_end=None) -> None:
         """Add overlaps by hand, e.g. to bridge a gap the constraints leave.
 
         They are kept in manual and survive every regeneration of the candidates (until
         remove_candidates), and are added to the current candidates too, if there are any.
         A hand-added overlap replaces whatever is at the same start and end, an earlier
-        hand-added one included, so its extra_penalty is the one that applies.
+        hand-added one included, so its extra_penalty is the one that applies. Its range
+        is the whole sequence unless one is given: a hand-added overlap is taken as the
+        user's call, not the local conditions' (see Candidates).
         """
-        self.manual.add(starts, ends, extra_penalty, skip_duplicates=False)
+        self.manual.add(starts, ends, extra_penalty, range_start, range_end,
+                        skip_duplicates=False)
         if self.candidates is not None:
-            self.candidates.add(starts, ends, extra_penalty, skip_duplicates=False)
+            self.candidates.add(starts, ends, extra_penalty, range_start, range_end,
+                                skip_duplicates=False)
 
     def remove_candidates(self, starts, ends) -> None:
         """Remove overlaps added by hand (see add_candidates), given as for add_candidates.
@@ -402,6 +460,10 @@ class Overlaps:
         indices selects constraints by their position in self.constraints (all by default)
         or conditions by name, mixed freely. The overlap start range [a, b) is the same for
         every subplot. Returns the axes array.
+
+        A local constraint is drawn as its reach either way instead of a score, over the
+        same sequence coordinates (see LocalCondition.plot_rows), so the x axis stays
+        shared with the rest.
         """
         if indices is None:
             indices = range(len(self.constraints))
@@ -611,6 +673,23 @@ class Fragmentor:
         return self.fragment_overlaps
 
     def add_condition(self, condition: Condition, fragment: bool = False) -> None:
+        """Add a condition to one level (see Overlaps.add_condition).
+
+        A local condition on the fragment level is checked against the length it has to
+        cover: its profiler looks max_range bp either way, and a fragment can sit anywhere
+        in a segment, so a max_range below max_segment_len leaves part of the segment the
+        fragment will be assembled in unexamined.
+        """
+        if (fragment and condition.is_local
+                and condition.scorer.max_range < self.max_segment_len):
+            warnings.warn(
+                f"The local condition {condition.label!r} looks "
+                f"{condition.scorer.max_range} bp around an overlap, less than "
+                f"max_segment_len ({self.max_segment_len}). A fragment can sit anywhere "
+                f"in a segment, so the rest of that segment is left unchecked; pass "
+                f"max_range={self.max_segment_len} to cover it.",
+                stacklevel=2,
+            )
         self._level(fragment).add_condition(condition)
 
     def get_condition(self, name: str, fragment: bool = False) -> Condition:
@@ -683,9 +762,11 @@ class Fragmentor:
             gaps,
         )
 
-    def add_candidates(self, starts, ends, extra_penalty=0.0, fragment: bool = False) -> None:
+    def add_candidates(self, starts, ends, extra_penalty=0.0, range_start=None,
+                       range_end=None, fragment: bool = False) -> None:
         """Add overlaps by hand; they survive regeneration (see Overlaps.add_candidates)."""
-        self._level(fragment).add_candidates(starts, ends, extra_penalty)
+        self._level(fragment).add_candidates(starts, ends, extra_penalty,
+                                             range_start, range_end)
 
     def remove_candidates(self, starts, ends, fragment: bool = False) -> None:
         """Remove overlaps added by hand (see Overlaps.remove_candidates)."""

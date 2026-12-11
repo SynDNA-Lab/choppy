@@ -12,11 +12,21 @@ pytest.importorskip("ipywidgets")
 pytest.importorskip("plotly")
 pytest.importorskip("anywidget")
 
-from choppy.constraints import AbstractScorer, BoundaryMotif, Condition, Relaxed  # noqa: E402
+from choppy.constraints import (  # noqa: E402
+    AbstractScorer,
+    BoundaryMotif,
+    Condition,
+    LocalHomology,
+    Relaxed,
+)
 from choppy.explorer import (  # noqa: E402
+    AREA,
     CRITICAL,
+    LOOSER,
     MUTED,
     RELAXED,
+    SCORE,
+    STRICTER,
     coverage,
     describe_relaxed,
     format_value,
@@ -153,6 +163,104 @@ def test_explore_picks_the_shown_conditions_by_position_or_name():
         fragmentor().explore(show=5)
     with pytest.raises(KeyError, match="nope"):
         fragmentor().explore(show="nope")
+
+
+def with_local(max_val: float = 0, **kwargs) -> Fragmentor:
+    """A fragmentor whose second condition is local, over a sequence carrying one 40 bp
+    stretch four times, 100 bp apart, so that every level up to the third dips somewhere."""
+    seq = random_seq(1000)
+    rep = seq[600:640]
+    seq = seq[:300] + rep + seq[340:400] + rep + seq[440:500] + rep + seq[540:]
+    f = Fragmentor(seq, **SEG)
+    f.add_condition(Condition(BoundaryMotif("[GC]"), max_val=0, name="gc"))
+    f.add_condition(Condition(LocalHomology(max_range=200, kmer=8), max_val=max_val,
+                              name="local", **kwargs))
+    return f
+
+
+def test_explore_plots_a_local_condition_as_its_reach():
+    """A local condition has a range per overlap rather than a score, so its block carries
+    the two-sided reach picture (OverlapProfile.plot_reach) instead of the row minima."""
+    ex = with_local().explore()
+    assert ex._blocks == [0, 1]
+    profile = ex.level.conditions[1].profile
+    back, forward = profile.reach(0)
+
+    main, = [t for t in traces(ex, 1, "score") if t.name == "max_val = 0"]
+    np.testing.assert_array_equal(main.x, np.tile(np.arange(profile.n_positions), 2))
+    np.testing.assert_array_equal(main.y, np.concatenate([forward, back]))
+    assert main.marker.color == SCORE
+    # the dashed edges the reach saturates at, one of them labelled
+    edges = [t for t in traces(ex, 1, "light")]
+    assert sorted(t.y[0] for t in edges) == [-200, 200]
+    assert [t.name for t in edges if t.showlegend] == ["max_range = 200"]
+
+
+def test_explore_colours_the_neighbouring_levels_of_a_local_condition():
+    ex = with_local(max_val=1).explore()
+    drawn = {t.name: t for t in traces(ex, 1, "score")}
+    assert set(drawn) == {"max_val = 1", "max_val = 0 (stricter)", "max_val = 2 (looser)"}
+    assert drawn["max_val = 1"].marker.color == SCORE
+    assert drawn["max_val = 0 (stricter)"].marker.color == STRICTER
+    assert drawn["max_val = 2 (looser)"].marker.color == LOOSER
+    assert len({t.marker.color for t in drawn.values()}) == 3
+    assert all(t.opacity == 0.55 for t in drawn.values() if t.name != "max_val = 1")
+    # max_val 0 has no level below it, and a level that bounds nothing new is left out
+    assert "stricter" not in " ".join(t.name for t in traces(with_local().explore(), 1, "score"))
+
+
+def test_explore_gives_a_local_block_its_own_axis():
+    ex = with_local().explore()
+    assert ex.fig.layout.yaxis.title.text == "score"          # the map condition
+    assert ex.fig.layout.yaxis3.title.text == "reach (bp)"    # the local one
+    assert ex.fig.layout.yaxis3.zeroline and not ex.fig.layout.yaxis.zeroline
+    # the shared x axis is named for what both blocks measure along the sequence
+    assert ex.fig.layout.xaxis4.title.text.startswith("position in the sequence")
+
+
+def test_explore_scales_a_local_block_to_its_max_range():
+    """Reach saturates at +/- max_range, so the block is scaled to that, with a strip above
+    the top band for the legend instead of a band running under it."""
+    ex = with_local().explore()
+    low, high = ex.fig.layout.yaxis3.range
+    assert low < -200 and high > 200                   # the bands are inside the panel
+    assert high > 1.3 * 200                            # and there is room left above them
+    assert ex.fig.layout.yaxis.range is None           # a score block still autoranges
+
+
+def test_explore_redraws_a_local_block_when_its_ceiling_moves():
+    ex = with_local().explore()
+    panel = ex.panel(1)
+    before = [t.name for t in traces(ex, 1, "score")]
+    panel.fields["max_val"].value = "1"
+    assert ex.level.conditions[1].max_val == 1
+    after = [t.name for t in traces(ex, 1, "score")]
+    assert before == ["max_val = 0", "max_val = 1 (looser)"]
+    assert after[0] == "max_val = 1" and "max_val = 0 (stricter)" in after
+
+
+def test_explore_offers_a_local_condition_only_the_fields_it_has():
+    ex = with_local().explore()
+    panel = ex.panel(1)
+    assert panel.fields["min_val"].disabled and panel.fields["opt_val"].disabled
+    assert not panel.fields["max_val"].disabled and not panel.fields["start"].disabled
+    assert panel.new["min_val"].disabled and not panel.new["max_val"].disabled
+    assert "no min_val" in panel.relaxed_note.value
+    assert ex.checks[1].description == "[1] local (local)"
+    assert not ex.checks[1].disabled and ex.checks[1].value
+
+
+def test_explore_shades_the_area_of_a_local_condition():
+    ex = with_local(start=200, end=600).explore()
+    rows = ex.level.conditions[1].area_rows()
+    washes = [sh for sh in ex.fig.layout.shapes if sh.fillcolor == AREA]
+    assert [(sh.x0, sh.x1) for sh in washes] == [(rows[0] - 0.5, rows[1] + 0.5)]
+
+
+def test_explore_names_a_local_condition_like_any_other():
+    f = with_local()
+    assert f.explore(show="local")._blocks == [1]
+    assert f.explore(show=1)._blocks == [1]
 
 
 def test_explore_without_a_fragment_level_raises():

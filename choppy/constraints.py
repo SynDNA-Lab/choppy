@@ -234,6 +234,287 @@ class AbstractScorer(ABC):
         return (offset, scale), which turn them into the scorer's own units:
         real = offset + scale * stored. A cell left unwritten stays NaN, unusable."""
 
+@dataclass(frozen=True)
+class AbstractProfiler(ABC):
+    """Profiles every position of a sequence: the build half of a local condition.
+
+    Where a scorer answers "how good is this overlap", a profiler answers "how far from
+    here can the assembly reach before the rule breaks". Its answer is a pair of boundary
+    positions per profiled position, read at a level: the strength of the violation that
+    bounds the range. For LocalHomology a level is a number of copies of the k-mer.
+
+    Levels are not declared up front. The profiler says which level answers a given
+    threshold (level_of), and OverlapProfile builds that level's boundaries on demand and
+    keeps them, so the levels in hand are exactly the ones some condition has asked for.
+    Like a scorer, a profiler holds only the parameters that shape the profile, never
+    thresholds, so it is frozen and hashed by them: two equal profilers would build the
+    same profile. Subclasses must be frozen dataclasses too.
+    """
+    max_range: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_range, bool) or not isinstance(self.max_range, (int, np.integer)):
+            raise TypeError(f"max_range must be an int, got {self.max_range!r}")
+        if self.max_range <= 0:
+            raise ValueError(f"max_range must be positive, got {self.max_range}")
+
+    def build_profile(self, seq: str, grid: OverlapGrid) -> "OverlapProfile":
+        """An empty profile of seq over grid.
+
+        The one-off work every level reuses is done here, but no level is built until a
+        condition reads one (see OverlapProfile.ensure).
+        """
+        if len(seq) != grid.seq_len:
+            raise ValueError(f"Sequence is {len(seq)} long but the grid is for {grid.seq_len}")
+        return OverlapProfile(self, grid, self._prepare(seq))
+
+    def level_of(self, max_val: float) -> int:
+        """The level whose boundaries answer the threshold max_val.
+
+        A level is a count of copies here, so max_val = m is answered by level m + 1: the
+        range ends where the (m + 1)-th copy takes the count past m. A profiler whose
+        violation is continuous would instead snap max_val into its own grid of levels.
+        """
+        return int(max_val) + 1
+
+    def n_positions(self, seq_len: int) -> int:
+        """How many positions of a sequence of seq_len this profiler profiles."""
+        return max(seq_len - self.unit + 1, 0)
+
+    @property
+    @abstractmethod
+    def unit(self) -> int:
+        """How far one profiled position reaches, so an overlap [start, end) holds the
+        positions start .. end - unit."""
+
+    @abstractmethod
+    def _prepare(self, seq: str):
+        """Whatever every level of this sequence reuses, computed once. It is handed back
+        to _level_boundaries as it is; OverlapProfile only passes it along."""
+
+    @abstractmethod
+    def _level_boundaries(self, state, level: int) -> tuple[np.ndarray, np.ndarray]:
+        """The range of each profiled position at level, as two int64 arrays of absolute
+        positions: lo, the first position the range may hold, and hi, its exclusive end.
+
+        A position with no violation at that level at all keeps the whole sequence,
+        0 and seq_len, which bounds nothing when the ranges are intersected.  max_range
+        is not applied here: it is measured from an overlap's own edges, so
+        OverlapProfile.cell_ranges applies it once the positions have been intersected.
+        """
+
+
+def _reach_legend(ax):
+    """Lay the legend of a reach plot out as one horizontal strip above the points.
+
+    The points sit in two dense bands at +/- max_range with the dips between them, so
+    matplotlib's "best" placement drops the legend in the middle, over the only part
+    worth reading.  Extra y-margin makes the headroom the strip then sits in.
+    """
+    ax.margins(y=0.3)
+    ax.legend(fontsize=8, framealpha=0.9, loc="upper center",
+              ncol=len(ax.get_legend_handles_labels()[0]))
+
+
+@dataclass
+class OverlapProfile:
+    """One profiler's ranges over a grid: the local counterpart of OverlapMap.
+
+    rows holds the boundaries per level, {level: (lo, hi)}, each an int64 array of
+    absolute positions with one entry per profiled position. They are built on demand by
+    ensure and kept, so a profile holds exactly the levels its conditions have asked for.
+    cell_ranges turns a threshold into the range of every cell of the grid.
+
+    The rows do not depend on the overlap lengths, only on the sequence, so every view of
+    this profile shares them (and the growth of them); only the per-cell ranges are built
+    per grid.
+    """
+    profiler: AbstractProfiler
+    grid: OverlapGrid
+    state: object = field(repr=False)
+    rows: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict, repr=False)
+    cells: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict, repr=False)
+
+    @property
+    def levels(self) -> list[int]:
+        """The levels built so far, ascending."""
+        return sorted(self.rows)
+
+    def ensure(self, level: int) -> tuple[np.ndarray, np.ndarray]:
+        """The boundaries at level, built now if they are not in hand yet, along with
+        every level below it that is still missing.
+
+        Distinct copies lie at distinct distances, so a level whose boundaries are
+        everywhere the same as the one below it has found no further copy anywhere, and
+        every deeper level is that same row: it is reused instead of built.
+        """
+        if level < 1:
+            raise ValueError(f"A level must be at least 1, got {level}")
+        if level not in self.rows:
+            for n in range(max(self.rows, default=0) + 1, level + 1):
+                below = self.rows.get(n - 1)
+                row = self.profiler._level_boundaries(self.state, n)
+                if below is not None and np.array_equal(row[0], below[0]) \
+                        and np.array_equal(row[1], below[1]):
+                    self.rows.update({deeper: below for deeper in range(n, level + 1)})
+                    break
+                self.rows[n] = row
+        return self.rows[level]
+
+    def positions(self, max_val: float) -> tuple[np.ndarray, np.ndarray]:
+        """The range of every profiled position at the threshold max_val."""
+        return self.ensure(self.profiler.level_of(max_val))
+
+    def cell_ranges(self, max_val: float) -> tuple[np.ndarray, np.ndarray]:
+        """The range of every cell of the grid at the threshold max_val, as (lo, hi), both
+        shaped like the grid.
+
+        An overlap is only as clean as its worst position, so its range is the
+        intersection of the ranges of the positions it holds, and then max_range of the
+        profiler either way: it looked no further, so nothing beyond that is claimed.
+        Cached per level, so conditions on one threshold share the work.
+        """
+        level = self.profiler.level_of(max_val)
+        ranges = self.cells.get(level)
+        if ranges is None:
+            lo, hi = self._cell_ranges(*self.ensure(level))
+            reach = self.profiler.max_range
+            # measured from the overlap, not from one of its positions: an overlap with no
+            # violation within reach keeps exactly [start - reach, end + reach)
+            ranges = (np.maximum(lo, self.grid.starts - reach),
+                      np.minimum(hi, self.grid.ends + reach))
+            self.cells[level] = ranges
+        return ranges
+
+    def _cell_ranges(self, lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Intersect the per-position ranges over every cell: a running max of lo and min
+        of hi along the length axis, as KmerHomology._fill accumulates its worst score.
+
+        An overlap too short to hold one whole position has no evidence against it, so it
+        keeps the whole sequence. Those are the first `unit - min_len` length columns.
+        """
+        grid, unit = self.grid, self.profiler.unit
+        cell_lo = np.zeros(grid.shape, dtype=np.int64)
+        cell_hi = np.full(grid.shape, grid.seq_len, dtype=np.int64)
+        n_short = min(max(unit - grid.min_len, 0), grid.shape[1])
+        if n_short == grid.shape[1] or lo.size == 0:  # no overlap here holds a whole position
+            return cell_lo, cell_hi
+
+        # the padding only reaches overlaps past the sequence end, which the edge mask
+        # drops; it is neutral, so it bounds nothing
+        pad = grid.max_len - grid.min_len
+        padded_lo = np.concatenate([lo, np.zeros(pad, dtype=np.int64)])
+        padded_hi = np.concatenate([hi, np.full(pad, grid.seq_len, dtype=np.int64)])
+        width = grid.max_len - unit + 1
+        worst_lo = np.maximum.accumulate(
+            np.lib.stride_tricks.sliding_window_view(padded_lo, width), axis=1)
+        worst_hi = np.minimum.accumulate(
+            np.lib.stride_tricks.sliding_window_view(padded_hi, width), axis=1)
+        # column j is the overlap of length min_len + j, whose last position starts at
+        # offset min_len + j - unit; the short columns above are the negative ones.
+        take = max(grid.min_len - unit, 0)
+        cell_lo[:, n_short:] = worst_lo[:, take:]
+        cell_hi[:, n_short:] = worst_hi[:, take:]
+        return cell_lo, cell_hi
+
+    @property
+    def n_positions(self) -> int:
+        """How many positions of the sequence are profiled."""
+        return self.profiler.n_positions(self.grid.seq_len)
+
+    def reach(self, max_val: float, a: int = 0, b: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """How far the range of each profiled position in [a, b) reaches, as (back, forward):
+        the slack on each side of the position itself, in bases.
+
+        back is <= 0 and forward >= 0, both measured from the position's own span (back
+        from its start, forward from its end), and both bounded by max_range, exactly as
+        cell_ranges bounds an overlap: this is the range of a window holding that one
+        position and nothing else. So the two saturate together at max_range where nothing
+        bounds the position, and the sequence ends cut them short near the edges.
+        """
+        lo, hi = self.positions(max_val)
+        if b is None:
+            b = self.n_positions
+        if not 0 <= a < b <= self.n_positions:
+            raise ValueError(f"Position range [{a}, {b}) must be non-empty and within "
+                             f"[0, {self.n_positions})")
+        positions = np.arange(a, b, dtype=np.int64)
+        unit, reach = self.profiler.unit, self.profiler.max_range
+        back = np.maximum(lo[a:b], positions - reach) - positions
+        forward = np.minimum(hi[a:b], positions + unit + reach) - positions - unit
+        return back, forward
+
+    # ---- visualization -------------------------------------------------------------
+    # matplotlib is an optional dependency (the `plot` extra), so it is imported only
+    # when a plot is drawn.
+
+    def plot_reach(self, max_val: float = 0, a: int = 0, b: int | None = None, ax=None,
+                   neighbours: bool = True, label: str | None = None):
+        """Plot how far each profiled position in [a, b) reaches at the threshold max_val,
+        0 (tolerate nothing) by default: forward above the axis, back below it (see reach).
+
+        The picture is two flat lines at +/- max_range, where nothing bounds a position,
+        dipping towards 0 wherever a violation closes in -- and a dip towards 0 on both
+        sides at once is a position no fragment can be built around.
+
+        neighbours adds, in fainter points of their own colour, what one level either way
+        would give: in green the wider reach of tolerating one more violation
+        (max_val + 1), in red the narrower one of tolerating one less (max_val - 1, where
+        there is one). A looser level always lies outside the main points and a stricter
+        one inside, so the two read apart by position as well as by colour. A level
+        identical to the main one, which is what a level past the last violation gives, is
+        left out.
+
+        Draws on ax if given, otherwise on a new figure, and returns the axes.
+        """
+        if ax is None:
+            import matplotlib.pyplot as plt
+            _, ax = plt.subplots(figsize=(8, 4))
+        if b is None:
+            b = self.n_positions
+        positions = np.arange(a, b)
+
+        def draw(back, forward, **style):
+            """One level: every position twice, forward above the axis and back below."""
+            ax.scatter(np.concatenate([positions] * 2), np.concatenate([forward, back]),
+                       **style)
+
+        # the main level first, so it heads the legend; zorder keeps it on top either way
+        main = self.reach(max_val, a, b)
+        draw(*main, s=8, zorder=3, color="tab:blue",
+             label=f"max_val = {max_val:g}" if label is None else label)
+        wider = {-1: ("stricter", "tab:red"), 1: ("looser", "tab:green")}
+        for step in (-1, 1) if neighbours else ():
+            other = max_val + step
+            if other < 0:
+                continue
+            neighbour = self.reach(other, a, b)
+            if np.array_equal(neighbour, main):
+                continue  # this level bounds nothing the main one does not
+            which, color = wider[step]
+            draw(*neighbour, s=5, alpha=0.5, zorder=2, color=color,
+                 label=f"max_val = {other:g} ({which})")
+
+        reach = self.profiler.max_range
+        for edge in (-reach, reach):
+            ax.axhline(edge, color="0.45", linestyle="--", linewidth=1,
+                       label=f"max_range = {reach}" if edge > 0 else None)
+        ax.axhline(0, color="0.3", linewidth=1)
+        ax.set_xlabel("position")
+        ax.set_ylabel("back  <-  reach  ->  forward")
+        ax.set_title(f"{type(self.profiler).__name__}: positions in [{a}, {b})")
+        ax.grid(True, color="0.9")
+        _reach_legend(ax)
+        return ax
+
+    def view(self, grid: OverlapGrid) -> "OverlapProfile":
+        """This profile seen through grid, a sub-grid of its own (see OverlapGrid.slices).
+
+        The rows are the same objects, not copies, so a level built through either profile
+        is in hand for both; the per-cell ranges belong to the grid and are not shared.
+        """
+        self.grid.slices(grid)  # raises unless grid fits this one
+        return OverlapProfile(self.profiler, grid, self.state, self.rows)
 
 class Relaxed(NamedTuple):
     """One relaxed version of a condition (see Condition.add_relaxed). A bound left None
@@ -287,7 +568,7 @@ class Condition:
     refused and leaves the condition as it was. The scorer cannot be swapped once the
     condition is bound: its map would no longer match it.
     """
-    scorer: AbstractScorer
+    scorer: AbstractScorer | AbstractProfiler
     min_val: np.float16 | None = None
     max_val: np.float16 | None = None
     opt_val: np.float16 | None = None
@@ -298,8 +579,19 @@ class Condition:
     # Relaxed, so it cannot be changed in place, and kept sorted by extra_penalty, largest first
     relaxed: tuple[Relaxed, ...] = field(default=(), init=False, repr=False)
     _next_relaxed_id: int = field(default=0, init=False, repr=False)
-    map: OverlapMap | None = field(default=None, init=False, repr=False)
+    map: OverlapMap | OverlapProfile | None = field(default=None, init=False, repr=False)
     version: int = field(default=0, init=False, repr=False)
+
+    def __new__(cls, scorer=None, *args, **kwargs):
+        """A Condition handed a profiler instead of a scorer is a LocalCondition.
+
+        So a user writes Condition(...) either way, while the local behaviour lives in one
+        subclass instead of in branches through every method here. scorer has a default
+        because copy and pickle call __new__ with no arguments.
+        """
+        if cls is Condition and isinstance(scorer, AbstractProfiler):
+            return object.__new__(LocalCondition)
+        return object.__new__(cls)
 
     def __post_init__(self) -> None:
         self.start, self.end = self._fit_area(self.start, self.end, None)
@@ -418,6 +710,12 @@ class Condition:
         return np.inf if self.max_val is None else float(self.max_val)
 
     @property
+    def is_local(self) -> bool:
+        """Whether this condition reads ranges off a profile rather than scores off a map
+        (see LocalCondition)."""
+        return False
+
+    @property
     def is_constraint(self) -> bool:
         return self.min_val is not None or self.max_val is not None
 
@@ -425,9 +723,9 @@ class Condition:
     def is_objective(self) -> bool:
         return self.opt_val is not None
 
-    def bind(self, overlap_map: OverlapMap) -> None:
-        """Attach the map this condition reads its scores from, normally by the owning
-        Overlaps. A condition belongs to one level only, so it is bound once."""
+    def bind(self, overlap_map: OverlapMap | OverlapProfile) -> None:
+        """Attach the map, or the profile, this condition reads from, normally by the
+        owning Overlaps. A condition belongs to one level only, so it is bound once."""
         if self.map is not None:
             raise ValueError(
                 f"Condition is already bound to a map on {self.map.grid}. "
@@ -440,8 +738,13 @@ class Condition:
         object.__setattr__(self, "end", end)
         self.map = overlap_map
 
-    def feasible(self) -> np.ndarray:
+    def feasible(self, min_edge_len: int | None = None) -> np.ndarray:
         """Penalty of each overlap under this condition as a constraint.
+
+        min_edge_len is ignored: a map condition judges an overlap by its own score, and
+        the shortest segment or fragment is applied once by generate_candidates. It is in
+        the signature so that a level can call feasible on any of its constraints, local
+        or not (see LocalCondition.feasible).
 
         0 where the overlap passes, i.e. lies within [lower, upper], or lies outside the
         condition's area; otherwise the smallest extra_penalty among the relaxed versions
@@ -646,12 +949,184 @@ class Condition:
         ax.legend()
         return ax
 
+@dataclass(eq=False)
+class LocalCondition(Condition):
+    """A profiler with a ceiling: the local counterpart of Condition, which builds one of
+    these when it is handed a profiler instead of a scorer.
+
+    max_val is how much of the profiled violation an overlap may carry: for LocalHomology,
+    how many copies of its k-mers are tolerated, so 0 forbids any. There is no min_val and
+    no opt_val. The profile answers "how far can this overlap reach", and a floor on that
+    (a minimum required distance) has no use yet; an objective would need a score per
+    overlap, which a profile does not have.
+
+    Instead of a score, a local condition gives each overlap a range: the stretch of the
+    sequence it stays usable in. An overlap is feasible when its range leaves room for a
+    shortest segment or fragment on either side of it -- the one ending on the overlap and
+    the one starting on it both have to fit -- which is why feasible needs that length
+    here and ignores it on a map condition.
+
+    The area and relaxed machinery is the inherited one and needs no new rules: a higher
+    max_val tolerates more copies, so it widens the range, and add_relaxed already refuses
+    a relaxed max_val below the main one.
+    """
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scorer, AbstractProfiler):
+            raise TypeError(
+                f"A LocalCondition needs a profiler, got {type(self.scorer).__name__}. "
+                f"Pass it to Condition instead, which takes a scorer."
+            )
+        super().__post_init__()
+
+    @property
+    def is_local(self) -> bool:
+        return True
+
+    @property
+    def profile(self) -> OverlapProfile | None:
+        """The bound profile: the same object as map, under the name that fits it."""
+        return self.map
+
+    @staticmethod
+    def _check_level(value, what: str) -> None:
+        """Refuse a ceiling that is not a count of violations, which is what a level is."""
+        if np.isnan(value):
+            raise ValueError(f"{what} is NaN")
+        if value < 0 or value != int(value):
+            raise ValueError(
+                f"{what} is {value}: a local condition tolerates a whole number of "
+                f"violations (0 forbids any), since that is what a level counts"
+            )
+
+    @staticmethod
+    def _check_thresholds(min_val, max_val, opt_val, start, end) -> None:
+        for name, value in (("min_val", min_val), ("opt_val", opt_val)):
+            if value is not None:
+                raise ValueError(
+                    f"A local condition has no {name}: a profile gives the range an "
+                    f"overlap keeps, not a score, so only max_val (how much it may carry) "
+                    f"has a meaning"
+                )
+        if max_val is None:
+            raise ValueError("A local condition needs max_val: with no ceiling it is not a constraint")
+        LocalCondition._check_level(max_val, "Condition max_val")
+        if start is not None and end is not None and start >= end:
+            raise ValueError(f"Condition start {start} must be less than end {end}")
+
+    def add_relaxed(self, min_val: float | None = None, max_val: float | None = None,
+                    extra_penalty: float = 0.0, start: int | None = None,
+                    end: int | None = None) -> int:
+        """Add a relaxed version with a higher ceiling (see Condition.add_relaxed).
+
+        max_val has to be given: left None it would follow the main one and admit exactly
+        what the main one already admits. min_val is refused, as it is on the condition
+        itself.
+        """
+        if min_val is not None:
+            raise ValueError("A local condition has no min_val, so a relaxed version cannot set one")
+        if max_val is None:
+            raise ValueError(
+                "A relaxed version of a local condition must set max_val: left None it "
+                "would follow the main one and change nothing"
+            )
+        self._check_level(max_val, "Relaxed max_val")
+        return super().add_relaxed(None, max_val, extra_penalty, start, end)
+
+    def _fits(self, lo: np.ndarray, hi: np.ndarray, min_edge_len: int) -> np.ndarray:
+        """The cells whose range [lo, hi) leaves room for a segment or fragment of
+        min_edge_len on either side of the overlap."""
+        return (self.grid.ends - lo >= min_edge_len) & (hi - self.grid.starts >= min_edge_len)
+
+    def applied_ranges(self, min_edge_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The penalty of each overlap and the range it keeps, as (penalties, lo, hi) over
+        the grid.
+
+        The penalties are as Condition.feasible gives them: 0 where the overlap passes the
+        main ceiling or lies outside the area, otherwise the smallest extra_penalty among
+        the relaxed versions it passes, inf where it passes none.
+
+        The range is the one of the version that admitted the overlap, not the main one:
+        an overlap admitted only by a relaxed ceiling is usable over that version's wider
+        range, and saying otherwise would hand the assembly a range the overlap does not
+        have. An overlap outside the area, or forbidden, keeps the whole sequence, since
+        this condition says nothing about it.
+        """
+        if self.map is None:
+            raise ValueError("Condition must be bound to a profile before applied_ranges")
+        if min_edge_len is None:
+            raise ValueError(
+                f"The local condition {self.label!r} needs min_edge_len: an overlap is "
+                f"feasible only if its range holds a shortest segment or fragment on "
+                f"either side of it"
+            )
+        grid = self.grid
+        penalties = np.full(grid.shape, np.inf)
+        lo = np.zeros(grid.shape, dtype=np.int64)
+        hi = np.full(grid.shape, grid.seq_len, dtype=np.int64)
+
+        # sorted largest penalty first, so where several pass the smallest is written last
+        for _, _r_min, r_max, r_penalty, r_start, r_end in self.relaxed:
+            # a relaxed ceiling left None follows the main one, as it is now
+            r_lo, r_hi = self.map.cell_ranges(self.upper if r_max is None else r_max)
+            passes = self._fits(r_lo, r_hi, min_edge_len) \
+                & grid.edge_mask(grid.min_len, r_start, r_end)
+            penalties[passes] = r_penalty
+            lo[passes], hi[passes] = r_lo[passes], r_hi[passes]
+
+        main_lo, main_hi = self.map.cell_ranges(self.upper)
+        passes = self._fits(main_lo, main_hi, min_edge_len)
+        outside = ~grid.edge_mask(grid.min_len, self.start, self.end)
+        penalties[passes | outside] = 0.0
+        lo[passes], hi[passes] = main_lo[passes], main_hi[passes]
+        lo[outside], hi[outside] = 0, grid.seq_len
+        return penalties, lo, hi
+
+    def feasible(self, min_edge_len: int | None = None) -> np.ndarray:
+        """Penalty of each overlap under this condition (see applied_ranges).
+
+        min_edge_len is the shortest segment or fragment of the level, and is required:
+        without it there is nothing to measure the range against.
+        """
+        return self.applied_ranges(min_edge_len)[0]
+
+    def row_minima(self, a: int = 0, b: int | None = None) -> np.ndarray:
+        raise NotImplementedError(
+            f"The local condition {self.label!r} has no score per overlap, only a range, "
+            f"so there are no row minima to read. Use applied_ranges for the ranges, or "
+            f"profile.reach for how far each position reaches."
+        )
+
+    def plot_rows(self, a: int = 0, b: int = None, ax=None):
+        """Plot how far each position reaches under this condition's ceiling, forward above
+        the axis and back below it (see OverlapProfile.plot_reach), with the area shaded.
+
+        The relaxed versions are not drawn: each has a ceiling of its own, so it would be
+        another pair of point clouds over its own stretch. plot_reach already shows one
+        level either way, which is the same picture for a relaxed version one step up.
+        """
+        ax = self._plot_axes(ax)
+        # clamped, so a caller plotting several conditions over one range of starts (see
+        # Overlaps.plot_rows) can pass the same b even where there are fewer positions
+        b = self.profile.n_positions if b is None else min(b, self.profile.n_positions)
+        self.profile.plot_reach(self.upper, a, b, ax=ax, label=f"max_val = {self.upper:g}")
+        self._plot_area(ax, a, b)
+        ax.set_title(f"{self.label}: positions in [{a}, {b})")
+        _reach_legend(ax)  # the area adds an entry, so the strip is laid out again
+        return ax
+
 class MapStore:
-    """One map per scorer over one grid, shared by every condition and level using it.
+    """One map per scorer, and one profile per profiler, over one grid, shared by every
+    condition and level using it.
 
     A map is built the first time its scorer is asked for; equal scorers (same type and
     parameters) get the same map. The stored values are read-only, since a write through
     one condition would silently change every other condition reading the same map.
+
+    A profile is kept the same way, keyed by its profiler, and the two share this store
+    because a condition takes either and does not care which it got. Its rows are not
+    frozen: unlike a map, a profile is built empty and grows as conditions ask for deeper
+    levels (see OverlapProfile), and every reader shares that growth on purpose.
     """
 
     def __init__(self, seq: str, grid: OverlapGrid):
@@ -660,9 +1135,17 @@ class MapStore:
         self.seq = seq
         self.grid = grid
         self._maps: dict[AbstractScorer, OverlapMap] = {}
+        self._profiles: dict[AbstractProfiler, OverlapProfile] = {}
 
-    def get(self, scorer: AbstractScorer) -> OverlapMap:
-        """The map of scorer over the whole grid, built on first use."""
+    def get(self, scorer: AbstractScorer | AbstractProfiler) -> OverlapMap | OverlapProfile:
+        """The map of scorer, or the profile of a profiler, over the whole grid, built on
+        first use."""
+        if isinstance(scorer, AbstractProfiler):
+            profile = self._profiles.get(scorer)
+            if profile is None:
+                profile = scorer.build_profile(self.seq, self.grid)
+                self._profiles[scorer] = profile
+            return profile
         overlap_map = self._maps.get(scorer)
         if overlap_map is None:
             overlap_map = scorer.build_map(self.seq, self.grid)
@@ -670,18 +1153,21 @@ class MapStore:
             self._maps[scorer] = overlap_map
         return overlap_map
 
-    def view(self, scorer: AbstractScorer, grid: OverlapGrid) -> OverlapMap:
-        """The map of scorer seen through grid, a sub-grid of the store's."""
+    def view(self, scorer: AbstractScorer | AbstractProfiler,
+             grid: OverlapGrid) -> OverlapMap | OverlapProfile:
+        """The map, or profile, of scorer seen through grid, a sub-grid of the store's."""
         return self.get(scorer).view(grid)
 
-    def __contains__(self, scorer: AbstractScorer) -> bool:
-        return scorer in self._maps
+    def __contains__(self, scorer: AbstractScorer | AbstractProfiler) -> bool:
+        return scorer in self._maps or scorer in self._profiles
 
     def __len__(self) -> int:
-        return len(self._maps)
+        """How many maps and profiles are built, the two counted together."""
+        return len(self._maps) + len(self._profiles)
 
     def __repr__(self) -> str:
-        return f"MapStore({len(self)} maps on {self.grid})"
+        return (f"MapStore({len(self._maps)} maps, {len(self._profiles)} profiles "
+                f"on {self.grid})")
 
 ## TODO: rewrite as a scorer (thresholds live on the Condition) and fill the whole map
 # class PolyX(AbstractScorer):
@@ -910,3 +1396,71 @@ class BoundaryMotif(AbstractScorer):
         values[:] = (~bounded).astype(np.float16)
         return 0.0, 1.0
 
+@dataclass(frozen=True)
+class LocalHomology(AbstractProfiler):
+    """How far an overlap reaches before one of its k-mers turns up again.
+
+    The profiled positions are the k-mer starts. Level n of a position is its n-th nearest
+    other copy on each side, so the range at level n holds no n copies of the k-mer and a
+    condition tolerating m copies reads level m + 1. With include_reverse a copy on the
+    other strand counts too, which is what matters for assembly: the piece would anneal
+    either way.
+
+    A range never holds a complete copy, and may hold up to kmer - 1 bases of one: with
+    the nearest previous copy at p and the nearest next one at q, the range of that
+    position is [p + 1, q + kmer - 1). An overlap keeps the intersection of its k-mers'
+    ranges, and at most max_range either way, so a range reaching that far means "clean as
+    far as this profiler looked".
+    """
+    kmer: int = 15
+    include_reverse: bool = True
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if isinstance(self.kmer, bool) or not isinstance(self.kmer, (int, np.integer)):
+            raise TypeError(f"kmer must be an int, got {self.kmer!r}")
+        if self.kmer < 2 or self.kmer > 16:  # as BackgroundKmers: 2 bits a base in a uint64
+            raise ValueError(f"kmer must be between 2 and 16, got {self.kmer}")
+
+    @property
+    def unit(self) -> int:
+        return self.kmer
+
+    def _prepare(self, seq: str) -> tuple[int, np.ndarray, np.ndarray]:
+        """The k-mers grouped by identity: the one sort every level reuses.
+
+        The canonical code, the smaller of a k-mer's own code and its reverse
+        complement's, is equal for two positions exactly when one carries the other's
+        k-mer or its reverse complement. A palindromic k-mer equals its own reverse
+        complement, so it is one entry of its group, not a copy of itself.
+
+        The sort is stable, so within a group the positions stay ascending and the n-th
+        previous copy of a position is simply n ranks earlier.
+        """
+        if len(seq) < self.kmer:  # not one whole k-mer: nothing to profile
+            return len(seq), np.zeros(0, dtype=np.uint64), np.zeros(0, dtype=np.int64)
+        codes = encode_kmers(seq, self.kmer)
+        if self.include_reverse:
+            # position i of the reversed rc codes is the code of rc(seq[i:i + kmer])
+            codes = np.minimum(codes, encode_kmers(reverse_complement(seq), self.kmer)[::-1])
+        order = np.argsort(codes, kind="stable")
+        return len(seq), codes[order], order
+
+    def _level_boundaries(self, state, level: int) -> tuple[np.ndarray, np.ndarray]:
+        """The range of every k-mer start at level: out to its level-th nearest copy on
+        each side, or the whole sequence where it has no level-th copy at all.
+
+        The copies are found wherever they are; max_range bounds the range of an overlap,
+        not the search (see OverlapProfile.cell_ranges), so a copy just beyond it still
+        shows up here and is simply clipped away there.
+        """
+        seq_len, keys, order = state
+        lo = np.zeros(len(order), dtype=np.int64)
+        hi = np.full(len(order), seq_len, dtype=np.int64)
+        if level < len(order):
+            # ranks level apart in one group: the level-th previous and next copy
+            same = keys[level:] == keys[:-level]
+            earlier, later = order[:-level][same], order[level:][same]
+            lo[later] = np.maximum(lo[later], earlier + 1)
+            hi[earlier] = np.minimum(hi[earlier], later + self.kmer - 1)
+        return lo, hi

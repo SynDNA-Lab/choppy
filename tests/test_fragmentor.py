@@ -1,10 +1,18 @@
 import itertools
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 import pytest
 
-from choppy.constraints import AbstractScorer, BoundaryMotif, Condition, MapStore, OverlapGrid
+from choppy.constraints import (
+    AbstractScorer,
+    BoundaryMotif,
+    Condition,
+    LocalHomology,
+    MapStore,
+    OverlapGrid,
+)
 from choppy.fragmentor import Candidates, Fragmentor, GapError, NoAssemblyError, Overlaps
 
 
@@ -1114,3 +1122,235 @@ def test_remove_relaxed_makes_the_candidates_stale_and_reopens_the_gap():
     assert f.segment_overlaps.candidates_stale
     with pytest.raises(GapError):
         f.chop()
+
+
+# --------------------------------------------------------- local conditions and ranges
+
+
+def planted(n=1200, at=600, length=40, copy_at=660, seed=0) -> str:
+    """A random sequence with one stretch repeated, so its k-mers have a copy nearby."""
+    seq = list(random_seq(n, seed=seed))
+    seq[copy_at:copy_at + length] = seq[at:at + length]
+    return "".join(seq)
+
+
+def local(max_range=400, kmer=8, **thresholds) -> Condition:
+    return Condition(LocalHomology(max_range=max_range, kmer=kmer), **thresholds)
+
+
+def test_candidates_keep_the_whole_sequence_as_their_range_by_default():
+    c = Candidates(100, [10, 20], [15, 28])
+    np.testing.assert_array_equal(c.range_start, [0, 0, 0, 0])
+    np.testing.assert_array_equal(c.range_end, [100, 100, 100, 100])
+
+
+def test_candidates_take_a_range_per_entry_or_one_for_all():
+    c = Candidates(100, [10, 20], [15, 28], 0.0, [5, 12], [40, 60])
+    np.testing.assert_array_equal(c.range_start, [0, 5, 12, 0])      # sentinels at the ends
+    np.testing.assert_array_equal(c.range_end, [100, 40, 60, 100])
+    c.add([30, 40], [35, 45], 0.0, 7, 80)
+    np.testing.assert_array_equal(c.range_start, [0, 5, 12, 7, 7, 0])
+    np.testing.assert_array_equal(c.range_end, [100, 40, 60, 80, 80, 100])
+
+
+def test_candidates_reject_a_range_of_the_wrong_length():
+    with pytest.raises(ValueError, match="range_start must be a scalar or have 2 values"):
+        Candidates(100, [10, 20], [15, 28], 0.0, [1, 2, 3])
+
+
+def test_candidate_ranges_stay_with_their_overlap_through_add_and_remove():
+    c = Candidates(100, [50, 10, 30], [55, 15, 35], [0.5, 0.25, 0.75], [40, 1, 20], [70, 30, 50])
+    # add sorts every field together, so each overlap keeps its own penalty and range
+    assert list(zip(c.starts.tolist(), c.range_start.tolist(), c.range_end.tolist())) == [
+        (0, 0, 100), (10, 1, 30), (30, 20, 50), (50, 40, 70), (100, 0, 100)]
+    c.add(20, 25, 1.0, 15, 45)
+    c.remove(30, 35)
+    assert list(zip(c.starts.tolist(), c.range_start.tolist(), c.range_end.tolist())) == [
+        (0, 0, 100), (10, 1, 30), (20, 15, 45), (50, 40, 70), (100, 0, 100)]
+    np.testing.assert_array_equal(c.extra_penalty, [0.0, 0.25, 1.0, 0.5, 0.0])
+
+
+def test_candidates_replacing_a_duplicate_replaces_its_range_too():
+    c = Candidates(100, 10, 20, 0.5, 5, 60)
+    c.add(10, 20, 0.25, 8, 70, skip_duplicates=True)
+    assert (c.range_start[1], c.range_end[1], c.extra_penalty[1]) == (5, 60, 0.5)
+    c.add(10, 20, 0.25, 8, 70, skip_duplicates=False)
+    assert (c.range_start[1], c.range_end[1], c.extra_penalty[1]) == (8, 70, 0.25)
+
+
+def test_candidates_are_read_only_so_a_range_cannot_be_written_behind_their_back():
+    c = Candidates(100, 10, 20)
+    with pytest.raises(ValueError):
+        c.range_start[0] = 5
+
+
+def test_generated_candidates_without_a_local_condition_leave_the_range_open():
+    ov = Overlaps(random_seq(200), 5, 8)
+    ov.add_condition(motif("GC", max_val=0))
+    c = ov.generate_candidates(20)
+    assert c.n_overlaps
+    np.testing.assert_array_equal(c.range_start, np.zeros(len(c)))
+    np.testing.assert_array_equal(c.range_end, np.full(len(c), 200))
+
+
+def test_generated_candidates_carry_the_range_of_the_local_condition():
+    seq = planted()
+    ov = Overlaps(seq, 20, 30)
+    condition = local(max_range=400, kmer=8, max_val=0)
+    ov.add_condition(condition)
+    c = ov.generate_candidates(100)
+
+    _, lo, hi = condition.applied_ranges(100)
+    for start, end, got_lo, got_hi in zip(c.starts[1:-1], c.ends[1:-1],
+                                          c.range_start[1:-1], c.range_end[1:-1]):
+        i, j = ov.grid.cell(start, end)
+        assert (got_lo, got_hi) == (lo[i, j], hi[i, j])
+        assert end - got_lo >= 100 and got_hi - start >= 100   # it holds a shortest fragment
+        assert got_lo <= start < end <= got_hi                 # and the overlap itself
+    assert np.any(c.range_start[1:-1] > 0)                     # the repeat really bounds some
+
+
+def test_two_local_conditions_intersect_their_ranges():
+    seq = planted()
+    ov = Overlaps(seq, 20, 30)
+    wide, narrow = local(max_range=400, kmer=8, max_val=1), local(max_range=120, kmer=8, max_val=1)
+    ov.add_condition(wide)
+    ov.add_condition(narrow)
+    c = ov.generate_candidates(100)
+    _, wide_lo, wide_hi = wide.applied_ranges(100)
+    _, narrow_lo, narrow_hi = narrow.applied_ranges(100)
+    for start, end, got_lo, got_hi in zip(c.starts[1:-1], c.ends[1:-1],
+                                          c.range_start[1:-1], c.range_end[1:-1]):
+        i, j = ov.grid.cell(start, end)
+        assert got_lo == max(wide_lo[i, j], narrow_lo[i, j])
+        assert got_hi == min(wide_hi[i, j], narrow_hi[i, j])
+    assert np.any(c.range_end[1:-1] < 1200)
+
+
+def test_a_local_condition_forbids_only_the_overlaps_whose_range_is_too_tight():
+    seq = planted(copy_at=660)           # a copy 60 bp on: no 100 bp fragment clears it
+    free, bounded = Overlaps(seq, 20, 30), Overlaps(seq, 20, 30)
+    bounded.add_condition(local(max_range=400, kmer=8, max_val=0))
+    kept = set(bounded.generate_candidates(100))
+    dropped = [p for p in free.generate_candidates(100) if p not in kept]
+    assert dropped
+    # the profile itself, not applied_ranges: a forbidden overlap claims no range there
+    condition = bounded.constraints[0]
+    lo, hi = condition.profile.cell_ranges(condition.max_val)
+    for start, end in dropped:
+        i, j = bounded.grid.cell(start, end)
+        assert end - lo[i, j] < 100 or hi[i, j] - start < 100
+
+
+def test_relaxing_a_local_condition_brings_candidates_back_with_its_range():
+    seq = planted(copy_at=660)
+    ov = Overlaps(seq, 20, 30)
+    condition = local(max_range=400, kmer=8, max_val=0)
+    ov.add_condition(condition)
+    strict = set(ov.generate_candidates(100))
+    condition.add_relaxed(max_val=1, extra_penalty=0.5)
+    relaxed = ov.generate_candidates(100)
+    regained = [p for p in relaxed if p not in strict]
+    assert regained
+    penalty = dict(zip(zip(relaxed.starts.tolist(), relaxed.ends.tolist()),
+                       relaxed.extra_penalty.tolist()))
+    assert all(penalty[p] == 0.5 for p in regained)
+    ranges = dict(zip(zip(relaxed.starts.tolist(), relaxed.ends.tolist()),
+                      zip(relaxed.range_start.tolist(), relaxed.range_end.tolist())))
+    for start, end in regained:                 # the wider range of the version that admitted it
+        assert end - ranges[(start, end)][0] >= 100 and ranges[(start, end)][1] - start >= 100
+
+
+def test_a_local_condition_makes_the_candidates_stale():
+    ov = Overlaps(planted(), 20, 30)
+    condition = local(max_range=400, kmer=8, max_val=0)
+    ov.add_condition(condition)
+    ov.generate_candidates(100)
+    assert not ov.candidates_stale
+    condition.max_val = 1
+    assert ov.candidates_stale
+
+
+def test_feasible_penalties_needs_the_shortest_edge_for_a_local_condition():
+    ov = Overlaps(planted(), 20, 30)
+    ov.add_condition(local(max_range=400, kmer=8, max_val=0))
+    with pytest.raises(ValueError, match="needs min_edge_len"):
+        ov.feasible_penalties()
+    assert np.isfinite(ov.feasible_penalties(100)).any()
+
+
+def test_feasible_penalties_sum_local_and_map_constraints():
+    ov = Overlaps(planted(), 20, 30)
+    mapped, localised = motif("GC", max_val=0), local(max_range=400, kmer=8, max_val=0)
+    ov.add_condition(mapped)
+    ov.add_condition(localised)
+    np.testing.assert_array_equal(ov.feasible_penalties(100),
+                                  mapped.feasible() + localised.feasible(100))
+
+
+def test_manual_candidates_keep_their_range_through_a_regeneration():
+    ov = Overlaps(planted(), 20, 30)
+    ov.add_condition(local(max_range=400, kmer=8, max_val=0))
+    ov.generate_candidates(100)
+    ov.add_candidates(100, 125, extra_penalty=0.5, range_start=50, range_end=400)
+    for _ in range(2):
+        c = ov.candidates
+        at = list(c).index((100, 125))
+        assert (c.range_start[at], c.range_end[at], c.extra_penalty[at]) == (50, 400, 0.5)
+        ov.generate_candidates(100)   # the manual overlap is merged in again, range and all
+
+
+def test_a_manual_candidate_without_a_range_is_left_unconstrained():
+    ov = Overlaps(planted(), 20, 30)
+    ov.add_condition(local(max_range=400, kmer=8, max_val=0))
+    ov.generate_candidates(100)
+    ov.add_candidates(600, 625)        # inside the planted repeat, which the condition forbids
+    c = ov.candidates
+    at = list(c).index((600, 625))
+    assert (c.range_start[at], c.range_end[at]) == (0, len(ov.seq))
+
+
+def test_both_levels_share_one_profile():
+    f = Fragmentor(planted(), 20, 30, 200, 600, 20, 30, 100, 300)
+    profiler = LocalHomology(max_range=600, kmer=8)
+    f.add_condition(Condition(profiler, max_val=0), fragment=True)
+    f.add_condition(Condition(profiler, max_val=0), fragment=False)
+    assert len(f.maps) == 1
+    fragment, segment = f.fragment_overlaps.constraints[0], f.segment_overlaps.constraints[0]
+    assert fragment.profile is not segment.profile          # a view each
+    assert fragment.profile.rows is segment.profile.rows     # over the same built levels
+    fragment.profile.cell_ranges(0)
+    assert segment.profile.levels == [1]
+
+
+def test_add_condition_warns_when_the_profiler_looks_less_far_than_a_segment():
+    f = Fragmentor(planted(), 20, 30, 200, 600, 20, 30, 100, 300)
+    with pytest.warns(UserWarning, match="less than max_segment_len"):
+        f.add_condition(local(max_range=300, kmer=8, max_val=0), fragment=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                      # covering the segment is enough
+        f.add_condition(local(max_range=600, kmer=9, max_val=0), fragment=True)
+
+
+def test_a_local_condition_runs_through_the_whole_chop():
+    f = Fragmentor(planted(n=2000, at=900, copy_at=960), 20, 30, 200, 600, 20, 30, 100, 300,
+                   min_step=4)
+    f.add_condition(local(max_range=600, kmer=8, max_val=0), fragment=True)
+    assembly = f.chop()
+    assert len(assembly) and assembly.segments[0][0] == 0
+    assert assembly.segments[-1][1] == 2000
+    c = f.fragment_overlaps.candidates
+    assert np.any(c.range_start[1:-1] > 0) or np.any(c.range_end[1:-1] < 2000)
+
+
+def test_plot_rows_draws_a_local_condition_beside_a_map_one(plt):
+    ov = Overlaps(planted(), 20, 30)
+    ov.add_condition(motif("GC", max_val=0, name="gc"))
+    ov.add_condition(local(max_range=400, kmer=8, max_val=0, name="local"))
+    axes = ov.plot_rows()
+    assert [ax.get_ylabel() for ax in axes] == ["score", "back  <-  reach  ->  forward"]
+    assert [ax.get_title() for ax in axes] == ["[0] gc", "[1] local"]
+    # the x axis is shared, and both are in sequence coordinates
+    assert axes[0].get_shared_x_axes().joined(axes[0], axes[1])
+    local_only = ov.plot_rows("local")
+    assert len(local_only) == 1 and local_only[0].get_title() == "local"

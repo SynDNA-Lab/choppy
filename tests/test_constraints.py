@@ -11,15 +11,19 @@ import numpy as np
 import pytest
 
 from choppy.constraints import (
+    AbstractProfiler,
     AbstractScorer,
     BackgroundKmers,
     BGHomology,
     BoundaryMotif,
     Condition,
     KmerHomology,
+    LocalCondition,
+    LocalHomology,
     MapStore,
     OverlapGrid,
     OverlapMap,
+    OverlapProfile,
     SelfHomology,
     check_seq,
     encode_kmers,
@@ -1186,3 +1190,511 @@ def test_relaxed_versions_are_not_shared_between_conditions(grid):
     b = bound(ConstScorer(fill=0.0), "A" * grid.seq_len, grid, max_val=0.5)
     a.add_relaxed(max_val=1.0, extra_penalty=1.0)
     assert b.relaxed == () and b.add_relaxed(max_val=1.0) == 0
+
+
+# ------------------------------------------------------------------- local profiles
+
+
+@dataclass(frozen=True, eq=False)
+class ConstProfiler(AbstractProfiler):
+    """Profiles from fixed per-level boundaries, to test the base classes in isolation.
+
+    One profiled position per base (unit 1), and a level above the highest one given
+    repeats the highest. Compared by identity, as the rows cannot be hashed.
+    """
+    rows: object = None  # {level: (lo, hi)}, one entry per base
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+    @property
+    def unit(self) -> int:
+        return 1
+
+    def _prepare(self, seq):
+        return len(seq)
+
+    def _level_boundaries(self, state, level):
+        lo, hi = self.rows[min(level, max(self.rows))]
+        return np.array(lo, dtype=np.int64), np.array(hi, dtype=np.int64)
+
+
+def local(seq, grid, profiler=None, **thresholds) -> Condition:
+    """A local condition on profiler, bound to the profile it builds over grid."""
+    profiler = LocalHomology(max_range=grid.seq_len, kmer=4) if profiler is None else profiler
+    c = Condition(profiler, **thresholds)
+    c.bind(profiler.build_profile(seq, grid))
+    return c
+
+
+def copies_of(seq: str, kmer: int, x: int, include_reverse: bool = True) -> list[int]:
+    """Every other position carrying the k-mer at x, the slow way."""
+    target, rc = seq[x:x + kmer], reverse_complement(seq[x:x + kmer])
+    return [j for j in range(len(seq) - kmer + 1)
+            if j != x and (seq[j:j + kmer] == target
+                           or (include_reverse and seq[j:j + kmer] == rc))]
+
+
+def test_abstract_profiler_cannot_be_instantiated():
+    with pytest.raises(TypeError):
+        AbstractProfiler(max_range=10)
+
+
+def test_profilers_are_frozen_and_hashed_by_parameters():
+    a, b = LocalHomology(max_range=100, kmer=8), LocalHomology(max_range=100, kmer=8)
+    assert a == b and hash(a) == hash(b) and len({a, b}) == 1
+    assert a != LocalHomology(max_range=100, kmer=9)
+    assert a != LocalHomology(max_range=100, kmer=8, include_reverse=False)
+    with pytest.raises(Exception):  # frozen
+        a.kmer = 9
+
+
+@pytest.mark.parametrize("max_range, error", [(0, ValueError), (-5, ValueError),
+                                              (1.5, TypeError), (True, TypeError)])
+def test_profiler_rejects_a_bad_max_range(max_range, error):
+    with pytest.raises(error):
+        LocalHomology(max_range=max_range)
+
+
+@pytest.mark.parametrize("kmer", [1, 17, 0])
+def test_local_homology_rejects_a_kmer_outside_the_encodable_range(kmer):
+    with pytest.raises(ValueError, match="kmer must be between 2 and 16"):
+        LocalHomology(max_range=100, kmer=kmer)
+
+
+def test_local_homology_boundaries_reach_to_the_nearest_copy():
+    kmer = 6
+    motif = "ACGTTC"
+    # one copy 30 bp on, so the k-mer at 20 is bounded on the right and the one at 50 on
+    # the left; a range may hold up to kmer - 1 bases of the copy, never all of it
+    seq = "A" * 20 + motif + "T" * 24 + motif + "C" * 20
+    p = LocalHomology(max_range=1000, kmer=kmer).build_profile(seq, OverlapGrid(len(seq), 8, 12))
+    lo, hi = p.ensure(1)
+    assert (lo[20], hi[20]) == (0, 50 + kmer - 1)
+    assert (lo[50], hi[50]) == (21, len(seq))
+    assert seq[lo[20]:hi[20]].count(motif) == 1  # its own, and no whole copy
+    assert seq[lo[50]:hi[50]].count(motif) == 1
+
+
+@pytest.mark.parametrize("include_reverse, bounded", [(True, True), (False, False)])
+def test_local_homology_counts_the_reverse_complement_only_when_asked(include_reverse, bounded):
+    kmer, motif = 6, "ACGTTG"
+    seq = "A" * 20 + motif + "T" * 24 + reverse_complement(motif) + "C" * 20
+    profiler = LocalHomology(max_range=1000, kmer=kmer, include_reverse=include_reverse)
+    lo, hi = profiler.build_profile(seq, OverlapGrid(len(seq), 8, 12)).ensure(1)
+    assert bool(hi[20] < len(seq)) is bounded
+    if bounded:
+        assert hi[20] == 50 + kmer - 1
+
+
+def test_local_homology_palindrome_is_not_a_copy_of_itself():
+    pal = "ACGCGT"
+    assert reverse_complement(pal) == pal
+    seq = "A" * 30 + pal + "T" * 30
+    lo, hi = LocalHomology(max_range=1000, kmer=6).build_profile(
+        seq, OverlapGrid(len(seq), 8, 12)).ensure(1)
+    assert (lo[30], hi[30]) == (0, len(seq))
+
+
+def test_local_homology_levels_reach_the_nth_copy():
+    kmer, motif = 5, "ACGTT"
+    gap = "T" * 20
+    seq = motif + gap + motif + gap + motif + gap + motif          # four copies, 25 bp apart
+    p = LocalHomology(max_range=1000, kmer=kmer).build_profile(seq, OverlapGrid(len(seq), 8, 12))
+    want = [(0 + 1, 50 + kmer - 1),      # the nearest copy either way: 0 behind, 50 ahead
+            (0, 75 + kmer - 1),          # no second copy behind, 75 is the second ahead
+            (0, len(seq))]               # no third copy either way
+    for level, (want_lo, want_hi) in enumerate(want, start=1):
+        lo, hi = p.ensure(level)
+        assert (lo[25], hi[25]) == (want_lo, want_hi), level
+
+
+@pytest.mark.parametrize("include_reverse", [True, False])
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_local_homology_boundaries_match_brute_force(include_reverse, seed):
+    n, kmer = 300, 5  # a short k-mer, so copies are plentiful
+    seq = random_seq(n, seed=seed)
+    p = LocalHomology(max_range=n, kmer=kmer,
+                      include_reverse=include_reverse).build_profile(seq, OverlapGrid(n, 10, 20))
+    for level in (1, 2, 3):
+        lo, hi = p.ensure(level)
+        for x in range(n - kmer + 1):
+            copies = copies_of(seq, kmer, x, include_reverse)
+            before = [j for j in copies if j < x][-level:]
+            after = [j for j in copies if j > x][:level]
+            assert lo[x] == (before[0] + 1 if len(before) == level else 0), (level, x)
+            assert hi[x] == (after[-1] + kmer - 1 if len(after) == level else n), (level, x)
+
+
+def test_profile_builds_no_level_until_one_is_read():
+    seq = random_seq(200)
+    p = LocalHomology(max_range=200, kmer=4).build_profile(seq, OverlapGrid(200, 10, 20))
+    assert p.levels == []
+    p.cell_ranges(0)
+    assert p.levels == [1]           # max_val 0 is answered by the first copy
+    p.cell_ranges(2)
+    assert p.levels == [1, 2, 3]     # tolerating two copies needs the third
+    p.cell_ranges(0)
+    assert p.levels == [1, 2, 3]     # nothing new built for a level in hand
+
+
+def test_profile_level_growth_stops_once_nothing_deeper_exists():
+    seq = "ACGT" * 3 + "TTTTTTTT"   # only a handful of repeated 4-mers
+    p = LocalHomology(max_range=100, kmer=4).build_profile(seq, OverlapGrid(len(seq), 6, 8))
+    p.ensure(12)
+    deepest = p.rows[max(p.levels)]
+    # every level past the one that found no further copy is that same row, not a new build
+    assert p.rows[12] is deepest and len(p.levels) == 12
+
+
+def test_profile_rejects_a_level_below_one():
+    p = LocalHomology(max_range=50, kmer=4).build_profile("A" * 60, OverlapGrid(60, 6, 8))
+    with pytest.raises(ValueError, match="at least 1"):
+        p.ensure(0)
+
+
+def test_profile_level_of_counts_one_past_the_tolerated_copies():
+    profiler = LocalHomology(max_range=50, kmer=4)
+    assert [profiler.level_of(m) for m in (0, 1, 5)] == [1, 2, 6]
+
+
+@pytest.mark.parametrize("min_len, max_len, kmer", [(10, 20, 5), (4, 9, 6), (8, 8, 4), (2, 12, 11)])
+def test_profile_cell_ranges_intersect_the_positions_of_the_overlap(min_len, max_len, kmer):
+    n = 200
+    seq, grid = random_seq(n, seed=min_len), OverlapGrid(n, min_len, max_len)
+    p = LocalHomology(max_range=n, kmer=kmer).build_profile(seq, grid)
+    lo_pos, hi_pos = p.ensure(1)
+    cell_lo, cell_hi = p.cell_ranges(0)
+    for i in range(grid.shape[0]):
+        for j in range(grid.shape[1]):
+            start, end = grid.overlap(i, j)
+            xs = [x for x in range(start, end - kmer + 1) if x < len(lo_pos)]
+            # an overlap too short to hold a whole k-mer has no evidence against it
+            assert cell_lo[i, j] == max((lo_pos[x] for x in xs), default=0)
+            assert cell_hi[i, j] == min((hi_pos[x] for x in xs), default=n)
+
+
+def test_profile_cell_ranges_reach_max_range_from_the_overlaps_own_edges():
+    n, reach = 400, 50
+    grid = OverlapGrid(n, 10, 30)
+    seq = random_seq(n, seed=7)  # no 12-mer repeats by chance, so only the clip bounds it
+    lo, hi = LocalHomology(max_range=reach, kmer=12).build_profile(seq, grid).cell_ranges(0)
+    np.testing.assert_array_equal(lo, np.broadcast_to(np.maximum(grid.starts - reach, 0),
+                                                      grid.shape))
+    np.testing.assert_array_equal(hi, np.minimum(grid.ends + reach, n))
+
+
+def test_profile_view_shares_its_rows_and_agrees_with_the_slice():
+    n, grid = 200, OverlapGrid(200, 4, 20)
+    seq = random_seq(n, seed=4)
+    full = LocalHomology(max_range=60, kmer=5).build_profile(seq, grid)
+    sub = full.view(OverlapGrid(n, 8, 15))
+    sub.cell_ranges(0)
+    assert full.levels == [1] and full.rows[1] is sub.rows[1]  # one build, shared both ways
+    rows, cols = grid.slices(sub.grid)
+    for seen, whole in zip(sub.cell_ranges(0), full.cell_ranges(0)):
+        np.testing.assert_array_equal(seen, whole[rows, cols])
+
+
+def test_profile_view_rejects_a_grid_that_does_not_fit():
+    grid = OverlapGrid(100, 8, 12)
+    p = LocalHomology(max_range=50, kmer=4).build_profile("A" * 100, grid)
+    with pytest.raises(ValueError, match="not within"):
+        p.view(OverlapGrid(100, 4, 12))
+
+
+def test_build_profile_checks_the_sequence_length():
+    with pytest.raises(ValueError, match="but the grid is for"):
+        LocalHomology(max_range=50, kmer=4).build_profile("A" * 99, OverlapGrid(100, 8, 12))
+
+
+# ------------------------------------------------------------------ local conditions
+
+
+def test_a_condition_on_a_profiler_is_a_local_condition():
+    c = Condition(LocalHomology(max_range=100, kmer=4), max_val=0)
+    assert type(c) is LocalCondition and c.is_local and c.is_constraint
+    assert not Condition(ConstScorer(), max_val=0).is_local
+    assert c.label == "LocalHomology"
+
+
+def test_a_local_condition_can_be_built_directly_but_not_from_a_scorer():
+    assert type(LocalCondition(LocalHomology(max_range=100, kmer=4), max_val=1)) is LocalCondition
+    with pytest.raises(TypeError, match="needs a profiler"):
+        LocalCondition(ConstScorer(), max_val=0)
+
+
+def test_a_local_condition_survives_a_copy():
+    import copy
+    c = Condition(LocalHomology(max_range=100, kmer=4), max_val=0, name="local")
+    clone = copy.copy(c)
+    assert type(clone) is LocalCondition and clone.name == "local" and clone.max_val == 0
+
+
+@pytest.mark.parametrize("thresholds", [{"min_val": 1}, {"opt_val": 0}, {"min_val": 0, "max_val": 2}])
+def test_a_local_condition_takes_only_max_val(thresholds):
+    with pytest.raises(ValueError, match="A local condition has no"):
+        Condition(LocalHomology(max_range=100, kmer=4), **thresholds)
+
+
+def test_a_local_condition_needs_max_val():
+    with pytest.raises(ValueError, match="needs max_val"):
+        Condition(LocalHomology(max_range=100, kmer=4), start=10, end=50)
+
+
+@pytest.mark.parametrize("max_val", [-1, 0.5, np.nan])
+def test_a_local_condition_takes_only_a_whole_count_of_violations(max_val):
+    with pytest.raises(ValueError):
+        Condition(LocalHomology(max_range=100, kmer=4), max_val=max_val)
+
+
+def test_a_local_condition_updates_its_ceiling_and_bumps_the_version():
+    grid = OverlapGrid(200, 8, 12)
+    c = local(random_seq(200), grid, max_val=0)
+    c.update(max_val=2)
+    assert c.max_val == 2 and c.version == 1
+    c.max_val = 2          # not a change
+    assert c.version == 1
+    with pytest.raises(ValueError):
+        c.update(max_val=1.5)
+    assert c.max_val == 2 and c.version == 1
+
+
+def test_the_profiler_of_a_bound_local_condition_cannot_be_swapped():
+    grid = OverlapGrid(200, 8, 12)
+    c = local(random_seq(200), grid, max_val=0)
+    assert c.profile is c.map
+    with pytest.raises(AttributeError):
+        c.scorer = LocalHomology(max_range=100, kmer=5)
+
+
+def test_a_local_condition_has_no_score_to_read():
+    c = local(random_seq(200), OverlapGrid(200, 8, 12), max_val=0)
+    with pytest.raises(NotImplementedError, match="no score per overlap"):
+        c.row_minima()
+
+
+def test_a_local_condition_needs_the_shortest_edge_to_judge_an_overlap():
+    c = local(random_seq(200), OverlapGrid(200, 8, 12), max_val=0)
+    with pytest.raises(ValueError, match="needs min_edge_len"):
+        c.feasible()
+
+
+def test_an_unbound_local_condition_cannot_be_asked_for_ranges():
+    c = Condition(LocalHomology(max_range=100, kmer=4), max_val=0)
+    with pytest.raises(ValueError, match="bound to a profile"):
+        c.applied_ranges(10)
+
+
+def test_a_local_condition_admits_an_overlap_whose_range_holds_a_shortest_edge():
+    # the positions in [20, 24) are pinned to [10, 30); everywhere else is wide open
+    n, grid = 40, OverlapGrid(40, 4, 4)
+    pinned = range(20, 24)
+    profiler = ConstProfiler(max_range=n, rows={1: ([10 if x in pinned else 0 for x in range(n)],
+                                                    [30 if x in pinned else n for x in range(n)])})
+    c = local("A" * n, grid, profiler, max_val=0)
+    penalties, got_lo, got_hi = c.applied_ranges(9)
+    starts = np.arange(grid.shape[0])
+    holds_pinned = (starts + 3 >= 20) & (starts <= 23)  # an overlap of 4 holding one of them
+    # a pinned overlap keeps [10, 30), an open one the whole sequence; either way a 9 bp
+    # edge has to fit before and after it, which fails towards both ends of its range
+    passes = np.where(holds_pinned, (starts >= 15) & (starts <= 21),
+                      (starts >= 5) & (starts <= 31))
+    np.testing.assert_array_equal(np.isfinite(penalties[:, 0]), passes)
+    assert passes.any() and (holds_pinned & passes).any() and (holds_pinned & ~passes).any()
+    # the range of an overlap that passes is the intersection of its positions'; a
+    # forbidden one claims none, so it reports the whole sequence
+    np.testing.assert_array_equal(got_lo[:, 0], np.where(holds_pinned & passes, 10, 0))
+    np.testing.assert_array_equal(got_hi[:, 0], np.where(holds_pinned & passes, 30, n))
+
+
+def test_a_local_condition_outside_its_area_admits_everything_and_claims_no_range():
+    n, grid = 60, OverlapGrid(60, 4, 4)
+    profiler = ConstProfiler(max_range=n, rows={1: ([x for x in range(n)],
+                                                    [x + 1 for x in range(n)])})
+    c = local("A" * n, grid, profiler, max_val=0, start=20, end=50)
+    penalties, lo, hi = c.applied_ranges(30)
+    inside = grid.edge_mask(grid.min_len, 20, 50)
+    # nothing passes such a narrow range, so only the overlaps outside the area are admitted
+    np.testing.assert_array_equal(penalties == 0, ~inside)
+    assert np.all(lo[~inside] == 0) and np.all(hi[~inside] == n)
+
+
+def test_a_relaxed_local_condition_admits_with_its_own_penalty_and_range():
+    n, grid = 60, OverlapGrid(60, 4, 4)
+    tight = ([max(x - 2, 0) for x in range(n)], [min(x + 2, n) for x in range(n)])
+    loose = ([max(x - 20, 0) for x in range(n)], [min(x + 20, n) for x in range(n)])
+    c = local("A" * n, grid, ConstProfiler(max_range=n, rows={1: tight, 2: loose}), max_val=0)
+    assert np.all(np.isinf(c.feasible(20)))          # the tight range holds no 20 bp edge
+    c.add_relaxed(max_val=1, extra_penalty=0.5)
+    penalties, lo, hi = c.applied_ranges(20)
+    assert np.all((penalties == 0.5) | np.isinf(penalties))  # nothing passes the main ceiling
+    admitted = penalties[:, 0] == 0.5
+    starts = np.arange(grid.shape[0])
+    np.testing.assert_array_equal(admitted, (starts >= 16) & (starts <= 40))
+    # the range is the relaxed one, the only version that admitted the overlap: the
+    # innermost position of the overlap, start + 3, bounds it at 20 either way
+    np.testing.assert_array_equal(lo[admitted, 0], np.maximum(starts + 3 - 20, 0)[admitted])
+    np.testing.assert_array_equal(hi[admitted, 0], np.minimum(starts + 20, n)[admitted])
+
+
+def test_a_relaxed_local_condition_takes_a_higher_ceiling_only():
+    c = local("A" * 60, OverlapGrid(60, 4, 4),
+              ConstProfiler(max_range=60, rows={1: ([0] * 60, [60] * 60)}), max_val=1)
+    with pytest.raises(ValueError, match="has no min_val"):
+        c.add_relaxed(min_val=0)
+    with pytest.raises(ValueError, match="must set max_val"):
+        c.add_relaxed(extra_penalty=1.0)
+    with pytest.raises(ValueError, match="is lower than main"):
+        c.add_relaxed(max_val=0)
+    with pytest.raises(ValueError, match="whole number"):
+        c.add_relaxed(max_val=2.5)
+    assert c.relaxed == () and c.version == 0
+
+
+def test_map_store_keeps_one_profile_per_profiler():
+    grid = OverlapGrid(120, 8, 12)
+    store = MapStore(random_seq(120), grid)
+    profiler = LocalHomology(max_range=60, kmer=4)
+    assert profiler not in store and len(store) == 0
+    assert store.get(profiler) is store.get(LocalHomology(max_range=60, kmer=4))
+    assert profiler in store and len(store) == 1
+    store.get(ConstScorer(fill=0.0))
+    assert len(store) == 2 and "1 maps, 1 profiles" in repr(store)
+    seen = store.view(profiler, OverlapGrid(120, 9, 11))
+    assert seen.grid == OverlapGrid(120, 9, 11) and seen.rows is store.get(profiler).rows
+
+
+# ------------------------------------------------------------------- plotting a profile
+
+
+def scattered(ax) -> dict:
+    """The points of each scatter on ax, by its legend label."""
+    drawn = {}
+    for points in ax.collections:
+        xy = np.asarray(points.get_offsets())
+        drawn[points.get_label()] = (xy[:, 0], xy[:, 1])
+    return drawn
+
+
+def test_reach_is_the_slack_on_each_side_of_a_position():
+    kmer, motif = 5, "ACGTT"
+    # copies 25 bp apart, so the k-mer at 25 is bounded both ways
+    seq = motif + "T" * 20 + motif + "T" * 20 + motif
+    # a grid down to kmer-length overlaps, so the view below fits inside it
+    p = LocalHomology(max_range=1000, kmer=kmer).build_profile(seq, OverlapGrid(len(seq), kmer, 12))
+    back, forward = p.reach(0)
+    lo, hi = p.positions(0)
+    assert (lo[25], hi[25]) == (1, 50 + kmer - 1)
+    assert (back[25], forward[25]) == (1 - 25, 50 + kmer - 1 - 25 - kmer)
+    assert np.all(back <= 0) and np.all(forward >= 0)
+
+    # a position's reach is the range of an overlap holding just that one k-mer, bounded
+    # the same way, so the two definitions have to agree
+    one = p.view(OverlapGrid(len(seq), kmer, kmer))
+    cell_lo, cell_hi = one.cell_ranges(0)
+    starts = np.arange(one.grid.shape[0])
+    np.testing.assert_array_equal(cell_lo[:, 0] - starts, back[:len(starts)])
+    np.testing.assert_array_equal(cell_hi[:, 0] - starts - kmer, forward[:len(starts)])
+
+
+def test_reach_saturates_at_max_range_where_nothing_bounds_a_position():
+    n, reach, kmer = 400, 50, 12
+    seq = random_seq(n, seed=7)  # no 12-mer repeats by chance
+    p = LocalHomology(max_range=reach, kmer=kmer).build_profile(seq, OverlapGrid(n, 10, 30))
+    back, forward = p.reach(0)
+    middle = slice(reach + kmer, n - kmer - reach)   # away from the sequence ends
+    np.testing.assert_array_equal(back[middle], -reach)
+    np.testing.assert_array_equal(forward[middle], reach)
+
+
+def test_reach_rejects_a_range_outside_the_profiled_positions():
+    p = LocalHomology(max_range=50, kmer=4).build_profile("A" * 60, OverlapGrid(60, 6, 8))
+    assert p.n_positions == 60 - 4 + 1
+    for a, b in [(0, p.n_positions + 1), (10, 10), (5, 3), (-1, 10)]:
+        with pytest.raises(ValueError, match="must be non-empty and within"):
+            p.reach(0, a, b)
+
+
+def test_plot_reach_draws_forward_above_and_back_below_the_axis(plt):
+    kmer = 5
+    seq = "ACGTT" + "T" * 20 + "ACGTT" + "T" * 20 + "ACGTT"
+    p = LocalHomology(max_range=40, kmer=kmer).build_profile(seq, OverlapGrid(len(seq), 8, 12))
+    ax = p.plot_reach(0)
+    back, forward = p.reach(0)
+    x, y = scattered(ax)["max_val = 0"]
+    # one point per position per side, the forward ones first
+    assert list(x) == list(range(p.n_positions)) * 2
+    np.testing.assert_array_equal(y, np.concatenate([forward, back]))
+    assert ax.get_xlabel() == "position" and "LocalHomology" in ax.get_title()
+
+
+def test_plot_reach_marks_the_max_range_the_profiler_looked(plt):
+    p = LocalHomology(max_range=40, kmer=5).build_profile(random_seq(200), OverlapGrid(200, 8, 12))
+    ax = p.plot_reach(0)
+    drawn = sorted(line.get_ydata()[0] for line in ax.lines)
+    assert drawn == [-40, 0, 40]
+    assert "max_range = 40" in ax.get_legend_handles_labels()[1]
+
+
+def test_plot_reach_adds_one_level_either_way_in_fainter_points(plt):
+    kmer = 5
+    gap = "T" * 20
+    seq = "ACGTT" + gap + "ACGTT" + gap + "ACGTT" + gap + "ACGTT"   # four copies
+    p = LocalHomology(max_range=1000, kmer=kmer).build_profile(seq, OverlapGrid(len(seq), 8, 12))
+
+    ax = p.plot_reach(1)
+    drawn = scattered(ax)
+    assert set(drawn) == {"max_val = 1", "max_val = 0 (stricter)", "max_val = 2 (looser)"}
+    assert ax.get_legend_handles_labels()[1][0] == "max_val = 1"   # the main level leads
+    main, = [c for c in ax.collections if c.get_label() == "max_val = 1"]
+    faint = [c for c in ax.collections if c.get_label() != "max_val = 1"]
+    assert main.get_alpha() is None and all(c.get_alpha() == 0.5 for c in faint)
+    # each level has a colour of its own, so the three clouds never read as one
+    colours = {c.get_label(): tuple(c.get_facecolor()[0]) for c in ax.collections}
+    assert len(set(colours.values())) == 3
+    # a higher ceiling reaches at least as far, a lower one no further
+    _, wider = p.reach(2)
+    _, narrower = p.reach(0)
+    assert np.all(wider >= p.reach(1)[1]) and np.all(narrower <= p.reach(1)[1])
+
+    # max_val 0 has no level below it, and neighbours can be turned off
+    assert set(scattered(p.plot_reach(0))) == {"max_val = 0", "max_val = 1 (looser)"}
+    assert set(scattered(p.plot_reach(1, neighbours=False))) == {"max_val = 1"}
+
+
+def test_plot_reach_leaves_out_a_neighbour_that_bounds_nothing_new(plt):
+    seq = "ACGT" * 3 + "TTTTTTTT"     # a handful of repeated 4-mers and no deep ones
+    p = LocalHomology(max_range=100, kmer=4).build_profile(seq, OverlapGrid(len(seq), 6, 8))
+    # nothing is that deeply repeated, so neither neighbour differs from the main level
+    assert np.array_equal(p.reach(7), p.reach(8)) and np.array_equal(p.reach(8), p.reach(9))
+    assert set(scattered(p.plot_reach(8))) == {"max_val = 8"}
+
+
+def test_local_condition_plot_rows_draws_its_reach_and_shades_its_area(plt):
+    grid = OverlapGrid(200, 8, 12)
+    c = local(random_seq(200), grid, LocalHomology(max_range=50, kmer=5), max_val=0,
+              start=40, end=120, name="homology")
+    ax = c.plot_rows()
+    back, forward = c.profile.reach(0)
+    _, y = scattered(ax)["max_val = 0"]
+    np.testing.assert_array_equal(y, np.concatenate([forward, back]))
+    labels = ax.get_legend_handles_labels()[1]
+    assert "area [40, 120)" in labels
+    # the area is laid out into the strip above the points, not left to "best" placement
+    # in the middle of the plot, where the dips worth reading are
+    assert ax.get_legend()._ncols == len(labels)
+    assert ax.get_title() == f"homology: positions in [0, {c.profile.n_positions})"
+
+
+def test_local_condition_plot_rows_clamps_a_range_past_the_last_position(plt):
+    grid = OverlapGrid(200, 8, 12)          # 193 starts, but only 186 positions at kmer 15
+    c = local(random_seq(200), grid, LocalHomology(max_range=50, kmer=15), max_val=0)
+    ax = c.plot_rows(0, grid.shape[0])      # as Overlaps.plot_rows passes it
+    x, _ = scattered(ax)["max_val = 0"]
+    assert x.max() == c.profile.n_positions - 1 == 185
+
+
+def test_plotting_an_unbound_local_condition_raises(plt):
+    c = Condition(LocalHomology(max_range=100, kmer=4), max_val=0)
+    with pytest.raises(ValueError, match="bound to a map before plotting"):
+        c.plot_rows()
