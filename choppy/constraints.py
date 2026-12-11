@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import NamedTuple, Callable
 from abc import ABC, abstractmethod
+import inspect
 import warnings
 import numpy as np
 from Bio import SeqIO
@@ -541,6 +542,45 @@ def _same(a, b) -> bool:
     return a == b
 
 
+Penalty = Callable[[np.ndarray, float], np.ndarray]
+"""How much an objective charges for a score off its optimum: (scores, opt_val) -> one
+penalty per score, finite, >= 0 and 0 at opt_val itself (see Condition)."""
+
+
+@dataclass(frozen=True)
+class LinearPenalty:
+    """The default objective penalty: weight per unit of distance from opt_val, in the
+    scorer's own units, the same either side of it.
+
+    Penalties are counted in segments (see Fragmentor.chop), so with the default weight of
+    1 an overlap whose score is one unit off the optimum costs as much as one more segment.
+    """
+    weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.weight) or self.weight < 0:
+            raise ValueError(f"LinearPenalty weight must be finite and >= 0, got {self.weight}")
+
+    def __call__(self, values: np.ndarray, opt_val: float) -> np.ndarray:
+        return self.weight * np.abs(values - opt_val)
+
+
+# scores around opt_val (added to it) that a new penalty is tried on, the fourth being opt_val
+_PENALTY_PROBE = np.array([-10.0, -1.0, -0.1, 0.0, 0.1, 1.0, 10.0])
+
+
+def _penalty_problem(got: np.ndarray, n: int) -> tuple[str, int | None] | None:
+    """What is wrong with got as the penalties of n scores, and the first score it is wrong
+    for when there is one; None when nothing is."""
+    if got.shape != (n,):
+        return f"returned shape {got.shape} for {n} scores, not one penalty per score", None
+    for bad, what in ((np.isnan(got), "NaN"), (np.isinf(got), "inf"), (got < 0, "a negative value")):
+        if bad.any():
+            first = int(np.argmax(bad))
+            return f"returned {what} ({got[first]})", first
+    return None
+
+
 @dataclass(eq=False)
 class Condition:
     """A scorer with thresholds: a constraint (min_val and/or max_val), an objective
@@ -561,6 +601,13 @@ class Condition:
     overlaps across the split unchecked. Let neighbouring areas overlap by at least the
     longest overlap to cover them.
 
+    As an objective, a condition charges each overlap in its area for how far its score is
+    from opt_val: penalty(scores, opt_val), LinearPenalty() by default. The charge is
+    counted in segments, like a relaxed penalty, and adds to it (see feasible). penalty can
+    be any function of that form, working on whole arrays; it is tried on a few scores
+    around opt_val when the condition is made, and checked again on the real scores each
+    time it is applied. It is fixed once the condition is made.
+
     The thresholds and the area can be changed after the condition is added, with update
     or by plain assignment (`c.max_val = 3`, `c.start = 100`). Every change that alters a
     value bumps version, which is how the owning level notices that its candidates are
@@ -575,6 +622,7 @@ class Condition:
     start: int | None = None
     end: int | None = None
     name: str | None = None
+    penalty: Penalty = field(default_factory=LinearPenalty)
     # changed only through add_relaxed and remove_relaxed, which bump version; a tuple of
     # Relaxed, so it cannot be changed in place, and kept sorted by extra_penalty, largest first
     relaxed: tuple[Relaxed, ...] = field(default=(), init=False, repr=False)
@@ -596,6 +644,7 @@ class Condition:
     def __post_init__(self) -> None:
         self.start, self.end = self._fit_area(self.start, self.end, None)
         self._check_thresholds(self.min_val, self.max_val, self.opt_val, self.start, self.end)
+        self._check_penalty(self.penalty, 0.0 if self.opt_val is None else float(self.opt_val))
         # __init__ leaves an init=False field with a plain default to the class attribute,
         # so version only reaches the instance here: its presence in __dict__ marks the
         # end of construction, after which threshold assignments go through update
@@ -621,6 +670,39 @@ class Condition:
                 raise ValueError(f"{what} {name} is NaN")
         if min_val is not None and max_val is not None and min_val > max_val:
             raise ValueError(f"{what} min_val {min_val} is above max_val {max_val}")
+
+    @staticmethod
+    def _check_penalty(penalty, opt_val: float) -> None:
+        """Refuse a penalty that cannot be called as penalty(scores, opt_val), or that
+        gives, for a few scores around opt_val, anything but one finite penalty >= 0 per
+        score with 0 at opt_val itself. The real scores are checked again when it is
+        applied (see _objective_penalties), since these few cannot stand for them all."""
+        if not callable(penalty):
+            raise TypeError(f"Condition penalty must be callable, got {penalty!r}")
+        probe = opt_val + _PENALTY_PROBE
+        try:
+            signature = inspect.signature(penalty)
+        except (TypeError, ValueError):  # some builtins have none to read; the call below still tests it
+            signature = None
+        if signature is not None:
+            try:
+                signature.bind(probe, opt_val)
+            except TypeError as e:
+                raise TypeError(f"Condition penalty must take (scores, opt_val): {e}") from None
+        try:
+            got = np.asarray(penalty(probe, opt_val), dtype=np.float64)
+        except Exception as e:
+            raise ValueError(f"Condition penalty failed on the scores {probe} around opt_val "
+                             f"{opt_val}: {e!r}") from e
+        problem = _penalty_problem(got, len(probe))
+        if problem is not None:
+            message, first = problem
+            at = "" if first is None else f" for the score {probe[first]}"
+            raise ValueError(f"Condition penalty {message}{at} (opt_val {opt_val}); it must give "
+                             f"one finite penalty >= 0 per score")
+        at_opt = got[int(np.flatnonzero(_PENALTY_PROBE == 0)[0])]
+        if not np.isclose(at_opt, 0.0, rtol=0.0, atol=1e-9):
+            raise ValueError(f"Condition penalty is {at_opt} at opt_val {opt_val} itself; it must be 0 there")
 
     @staticmethod
     def _fit_area(start, end, grid: OverlapGrid | None) -> tuple[int | None, int | None]:
@@ -666,6 +748,9 @@ class Condition:
             raise AttributeError("The scorer of a bound condition cannot be changed: add a new Condition")
         elif name == "relaxed":
             raise AttributeError("Relaxed conditions cannot be assigned: use add_relaxed / remove_relaxed")
+        elif name == "penalty":
+            raise AttributeError("The penalty of a condition is fixed once it is made: make a new "
+                                 "Condition with the one you want")
         else:
             super().__setattr__(name, value)
 
@@ -739,26 +824,37 @@ class Condition:
         self.map = overlap_map
 
     def feasible(self, min_edge_len: int | None = None) -> np.ndarray:
-        """Penalty of each overlap under this condition as a constraint.
+        """Penalty of each overlap under this condition: its constraint part plus its
+        objective part, counted in segments.
 
         min_edge_len is ignored: a map condition judges an overlap by its own score, and
         the shortest segment or fragment is applied once by generate_candidates. It is in
-        the signature so that a level can call feasible on any of its constraints, local
+        the signature so that feasible can be called the same way on any condition, local
         or not (see LocalCondition.feasible).
 
-        0 where the overlap passes, i.e. lies within [lower, upper], or lies outside the
-        condition's area; otherwise the smallest extra_penalty among the relaxed versions
-        it passes; inf where it passes none. An overlap passes only if it satisfies both
-        bounds at once. A condition with neither bound set is not a constraint and admits
-        everything. A NaN score fails every comparison, so it is never admitted by the
-        thresholds (only by lying outside the area).
+        As a constraint: 0 where the overlap passes, i.e. lies within [lower, upper], or
+        lies outside the condition's area; otherwise the smallest extra_penalty among the
+        relaxed versions it passes; inf where it passes none. An overlap passes only if it
+        satisfies both bounds at once. A NaN score fails every comparison, so it is never
+        admitted by the thresholds (only by lying outside the area). A condition with
+        neither bound set is not a constraint and admits everything.
+
+        As an objective: penalty(score, opt_val) added for each overlap inside the area,
+        and nothing outside it. A NaN score inside the area marks an overlap that cannot
+        be used (see AbstractScorer.build_map), so it gets inf, as a constraint gives it.
         """
         if self.map is None:
             raise ValueError("Condition must be bound to a map before feasible")
         values = self.map.get_values()
-        if not self.is_constraint:
-            return np.zeros(values.shape)
         outside = ~self.grid.edge_mask(self.grid.min_len, self.start, self.end)
+        penalties = (self._constraint_penalties(values, outside) if self.is_constraint
+                     else np.zeros(values.shape))
+        if self.is_objective:
+            penalties += self._objective_penalties(values, outside)
+        return penalties
+
+    def _constraint_penalties(self, values: np.ndarray, outside: np.ndarray) -> np.ndarray:
+        """The constraint part of feasible."""
         penalties = np.full(values.shape, np.inf)
 
         # sorted largest penalty first, so where several pass the smallest is written last
@@ -770,6 +866,31 @@ class Condition:
             penalties[(values >= r_lower) & (values <= r_upper) & r_inside] = r_penalty
 
         penalties[((values >= self.lower) & (values <= self.upper)) | outside] = 0.0
+        return penalties
+
+    def _objective_penalties(self, values: np.ndarray, outside: np.ndarray) -> np.ndarray:
+        """The objective part of feasible: penalty on the real scores inside the area,
+        checked to be one finite penalty >= 0 each."""
+        penalties = np.zeros(values.shape)
+        unusable = np.isnan(values) & ~outside
+        scored = ~outside & ~unusable
+        penalties[unusable] = np.inf
+        if not scored.any():
+            return penalties
+
+        opt_val = float(self.opt_val)
+        got = np.asarray(self.penalty(values[scored], opt_val), dtype=np.float64)
+        problem = _penalty_problem(got, int(scored.sum()))
+        if problem is not None:
+            message, first = problem
+            at = ""
+            if first is not None:
+                i, j = (int(k[first]) for k in np.nonzero(scored))
+                start, end = self.grid.overlap(i, j)
+                at = f" at the overlap ({start}, {end}), score {values[i, j]}"
+            raise ValueError(f"The penalty of {self.label!r} {message}{at} (opt_val {opt_val}); "
+                             f"it must give one finite penalty >= 0 per score")
+        penalties[scored] = got
         return penalties
 
     def add_relaxed(self, min_val: float | None = None, max_val: float | None = None, extra_penalty: float = 0.0, start: int | None = None, end: int | None = None) -> int:

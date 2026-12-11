@@ -117,21 +117,30 @@ One profiler's ranges over a grid: the local counterpart of `OverlapMap`. Fields
 ### `Condition` (dataclass, `eq=False`)
 
 A scorer plus thresholds. Fields: `scorer` (a scorer **or** a profiler), `min_val`,
-`max_val`, `opt_val`, `start` / `end` (the area it applies to), `name`, `relaxed` (a tuple
+`max_val`, `opt_val`, `start` / `end` (the area it applies to), `name`, `penalty` (the
+objective's charge, `LinearPenalty()` by default; fixed once made), `relaxed` (a tuple
 of `Relaxed`), `map` (set by `bind`; an `OverlapProfile` for a local condition),
 `version`.
+
+An objective's `penalty` is any `Penalty`: `(scores, opt_val) -> one penalty per score`,
+on whole arrays, finite, `>= 0` and 0 at `opt_val`. `LinearPenalty(weight)` (frozen
+dataclass) charges `weight * |score - opt_val|`; penalties are counted in segments.
 
 - `__new__`: a `Condition` handed a profiler is built as a `LocalCondition`, so a user
   writes `Condition(...)` either way and the local behaviour lives in one subclass instead
   of in branches through every method here. `scorer` has a default because `copy` and
   `pickle` call `__new__` with no arguments.
 - `is_local`: `False` here, `True` on `LocalCondition`.
-- `__post_init__`: validates the thresholds, then sets `version` on the instance. That
-  marks the end of construction.
+- `__post_init__`: validates the thresholds and the penalty, then sets `version` on the
+  instance. That marks the end of construction.
+- `_check_penalty(penalty, opt_val)` *(static)*: refuses a penalty that is not callable,
+  cannot take `(scores, opt_val)`, or gives, on a few probe scores around `opt_val`
+  (`_PENALTY_PROBE`), anything but one finite penalty `>= 0` per score with 0 at `opt_val`
+  (via `_penalty_problem`, shared with `_objective_penalties`).
 - `_check_thresholds(...)` *(static)*: at least one threshold must be set; no NaN
   threshold, and `min_val <= max_val` (via `_check_bounds`, shared with `add_relaxed`).
-- `__setattr__`: routes assignments to threshold fields through `update`, and blocks
-  swapping `scorer` once the condition is bound.
+- `__setattr__`: routes assignments to threshold fields through `update`, blocks
+  swapping `scorer` once the condition is bound, and blocks assigning `penalty`.
 - `update(min_val, max_val, opt_val, start, end)`: changes thresholds and the area
   atomically and bumps `version` only if a value actually changed. `Overlaps` uses
   `version` to detect stale candidates.
@@ -143,11 +152,15 @@ of `Relaxed`), `map` (set by `bind`; an `OverlapProfile` for a local condition),
 - `is_objective`: `opt_val` is set.
 - `bind(overlap_map)`: attaches the map, or the profile, once. Called by
   `Overlaps.add_condition`.
-- `feasible(min_edge_len=None)`: penalty per overlap: 0 where `lower <= value <= upper` or outside the
-  area, otherwise the smallest `extra_penalty` of a relaxed version it passes (inside
-  that version's area), `inf` if none. NaN fails every comparison. All 0 for a
-  non-constraint. `min_edge_len` is ignored here — it is in the signature so a level can
-  call `feasible` on any constraint, local or not.
+- `feasible(min_edge_len=None)`: penalty per overlap, the constraint part plus the
+  objective part. `min_edge_len` is ignored here — it is in the signature so `feasible`
+  can be called the same way on any condition, local or not.
+  - `_constraint_penalties`: 0 where `lower <= value <= upper` or outside the area,
+    otherwise the smallest `extra_penalty` of a relaxed version it passes (inside that
+    version's area), `inf` if none. NaN fails every comparison. All 0 for a non-constraint.
+  - `_objective_penalties`: `penalty(score, opt_val)` inside the area, 0 outside; a NaN
+    score inside the area is `inf`. The output is checked on the real scores, and an error
+    names the first bad overlap.
 - `add_relaxed(min_val, max_val, extra_penalty, start, end)`: adds a looser version
   (floor no higher, ceiling no lower) with a non-negative penalty, over the main area or
   a part of it (a local relaxation). A bound left `None` follows the main one; an area
@@ -342,17 +355,17 @@ they were built from, and the generation's `own` candidates before the manual me
 - `add_condition(condition)`: enforces a unique name (several conditions may share a scorer), then
   calls `condition.bind(maps.view(scorer, grid))`.
 - `get_condition(name)`: looks up a condition by name.
-- `feasible_penalties(min_edge_len=None)`: sum of `feasible()` over all constraints
-  (`inf` = forbidden). `min_edge_len` is needed only by a local constraint, which raises
+- `feasible_penalties(min_edge_len=None)`: sum of `feasible()` over all conditions,
+  constraints and objectives (`inf` = forbidden). `min_edge_len` is needed only by a local constraint, which raises
   without it.
 - `_penalties_and_ranges(min_edge_len)`: those penalties plus the range every overlap is
   left with — the **intersection** of the local constraints' ranges (`lo = max`,
   `hi = min`), the whole sequence when there are none.
 - `_thin(penalties)`: greedily, smallest penalty first, keeps a feasible cell and sets
   its neighbours within `min_step` (Manhattan distance in start/end, both directions) to
-  `inf`.
+  `inf`. The penalties include the objectives', so it keeps the overlaps nearer the optimum.
 - `generate_candidates(min_edge_len)`: `_penalties_and_ranges`, `inf` outside
-  `grid.edge_mask`, then `_thin`, then `grid.overlap`, then `Candidates` with the
+  `grid.edge_mask`, rounded to `PENALTY_DECIMALS` (1), then `_thin`, then `grid.overlap`, then `Candidates` with the
   penalties as `extra_penalty` and the intersected ranges (the generation's own), then
   `_with_manual` merges in `manual` (manual overlaps win). Records `_generated`.
 - `_with_manual(own)`: a copy of `own` with `manual` merged in (arrays shared until `add`).
@@ -420,7 +433,7 @@ Fields: `grid` (the union of both levels' overlap ranges), `maps` (a shared
   candidates. Raises `NoAssemblyError(_why_stuck(...))` if there's no path; otherwise
   `_walk_back` gives the `Assembly`.
 - `_shortest_path(starts, ends, min_len, max_len, extra_penalty)` *(static)*: one
-  forward DAG sweep; edge `i → j` weighs `1 + extra_penalty[j]`, so the cost is segments
+  forward DAG sweep; edge `i → j` weighs `EDGE_PRICE (1) + extra_penalty[j]`, so the cost is segments
   plus penalties of the overlaps used. Each vertex relaxes a window found by `searchsorted`, keeping
   only lengths within the bounds. Returns `(weights, back)`.
 - `_walk_back(back)` *(static)*: rebuilds the path from the back-pointers.
@@ -481,8 +494,13 @@ for the gaps. It displays as its `widget` through `_repr_mimebundle_`.
   (`_remove_manual`), and Refresh (`refresh()`: re-reads everything after outside changes).
 - `_relaxed_colors(i, c)`: each relaxed version keeps the first free colour slot for as long
   as it exists; beyond the three slots, versions are muted. Colours are never cycled.
-- `_read_candidates` / `_update_status`: split the candidates into the lanes, find the
-  gaps, and write the status line (counts, gaps with coordinates, staleness).
+- `_read_candidates` / `_update_status`: split the candidates into the lanes (`pass`:
+  generated, no penalty; `penalised`: generated, with one, split further into the
+  `PENALTY_BINS` steps; `manual`), find the gaps, and write the status line (counts, the
+  penalty colour key, gaps with coordinates, staleness).
+- `_lane_traces`: one stroke per lane, and per penalty step in `penalised`, coloured on the
+  violet ordinal ramp `PENALTY_RAMP` and drawn dearest first, so the colour at each
+  position is the cheapest penalty available there. Stale lanes are all `MUTED`.
 
 ---
 
@@ -545,6 +563,6 @@ Fragmentor.explore(fragment) ── LevelExplorer(level, lengths)
   `NoAssemblyError`.
 - **Fragments today:** the fragment level is generated and gap-checked, but `chop` only
   builds the path over the segment candidates, and it ignores the candidate ranges, so a
-  local condition currently shapes which overlaps are candidates but not how they chain. `extra_penalty` (relaxed constraints and
-  hand-added overlaps) is added to the path cost; `objectives` are stored but not yet
-  used (see the TODO in `_thin`).
+  local condition currently shapes which overlaps are candidates but not how they chain. `extra_penalty` (relaxed constraints,
+  objectives and hand-added overlaps) is added to the path cost. Objectives act on
+  overlaps only: there are no edge-level objectives yet (e.g. an optimal segment length).

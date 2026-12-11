@@ -5,6 +5,12 @@ import warnings
 import numpy as np
 from choppy.constraints import Condition, MapStore, OverlapGrid, check_seq
 
+# what one segment (an edge of the path) costs in chop: the unit every penalty is counted in
+EDGE_PRICE = 1.0
+# the generated penalties are rounded to this many decimals before thinning, so overlaps
+# that differ by less than that count as equally good and thinning keeps the ones by position
+PENALTY_DECIMALS = 1
+
 
 class NoAssemblyError(RuntimeError):
     """Raised when no chain of overlaps spans the sequence."""
@@ -267,9 +273,10 @@ class Overlaps:
         raise KeyError(f"No condition named {name!r} on this level; named ones: {names}")
 
     def feasible_penalties(self, min_edge_len: int | None = None) -> np.ndarray:
-        """Extra penalty of each overlap under all constraints: the sum of their
-        feasible() penalties, so 0 where every constraint passes outright, the relaxed
-        penalties added up where some pass only relaxed, and inf where any forbids it.
+        """Extra penalty of each overlap under all conditions: the sum of their
+        feasible() penalties, so 0 where every constraint passes outright and every
+        objective is at its optimum, the relaxed and objective penalties added up
+        elsewhere, and inf where any constraint forbids it.
 
         min_edge_len is the shortest segment or fragment of the level. Only a local
         constraint needs it (see LocalCondition.feasible); without one it is ignored.
@@ -287,14 +294,14 @@ class Overlaps:
         penalties = np.zeros(self.shape, dtype=float)
         lo = np.zeros(self.shape, dtype=np.int64)
         hi = np.full(self.shape, self.grid.seq_len, dtype=np.int64)
-        for constraint in self.constraints:
-            if constraint.is_local:
-                own, own_lo, own_hi = constraint.applied_ranges(min_edge_len)
+        for condition in self.conditions:  # every one is a constraint, an objective or both
+            if condition.is_local:
+                own, own_lo, own_hi = condition.applied_ranges(min_edge_len)
                 penalties += own
                 np.maximum(lo, own_lo, out=lo)
                 np.minimum(hi, own_hi, out=hi)
             else:
-                penalties += constraint.feasible()
+                penalties += condition.feasible()
         return penalties, lo, hi
 
     def _thin(self, penalties: np.ndarray) -> np.ndarray:
@@ -303,9 +310,10 @@ class Overlaps:
         Keeps no two overlaps closer than min_step (|delta start| + |delta end|), setting
         the dropped ones to inf. The overlaps are taken greedily, smallest penalty first
         (then by start, then end), so a penalised overlap is kept only away from every
-        kept better one. Works in place and returns penalties.
+        kept better one. The penalties include the objective ones, so thinning keeps the
+        overlaps closest to the optimum; generate_candidates rounds them first (see
+        PENALTY_DECIMALS). Works in place and returns penalties.
         """
-        ## TODO (after objective scoring): thin with respect to objectives too
         if self.min_step is None:
             return penalties
 
@@ -330,15 +338,17 @@ class Overlaps:
 
     def generate_candidates(self, min_edge_len: int) -> Candidates:
         """Potential overlaps, sorted by start then end, between the two edge sentinels:
-        the feasible ones, with the extra penalty of the relaxed constraints they pass, and
-        every overlap added by hand, with its own (it replaces a generated one at the same
-        start and end).
+        the feasible ones, with the extra penalty of the relaxed constraints they pass and
+        of the objectives (see feasible_penalties), and every overlap added by hand, with
+        its own (it replaces a generated one at the same start and end).
 
-        Each candidate also carries the range the local conditions leave it, the whole
-        sequence when there are none (see Candidates and LocalCondition)."""
+        The generated penalties are rounded to PENALTY_DECIMALS before thinning, and the
+        candidates carry them rounded. Each candidate also carries the range the local
+        conditions leave it, the whole sequence when there are none (see Candidates and
+        LocalCondition)."""
         penalties, lo, hi = self._penalties_and_ranges(min_edge_len)
         penalties[~self.grid.edge_mask(min_edge_len)] = np.inf
-        penalties = self._thin(penalties)
+        penalties = self._thin(np.round(penalties, PENALTY_DECIMALS))
 
         rows, cols = np.nonzero(~np.isinf(penalties))
         starts, ends = self.grid.overlap(rows, cols)
@@ -798,10 +808,10 @@ class Fragmentor:
     def chop(self) -> Assembly:
         """Cut the sequence into segments at candidate overlaps, at the lowest cost.
 
-        The cost is the number of segments plus the extra_penalty of every overlap used,
-        so with no penalties it is the fewest segments, and a penalty of p is worth p
-        extra segments: an overlap that passes a constraint only relaxed is used when
-        avoiding it would cost more than that.
+        The cost is EDGE_PRICE (1) per segment plus the extra_penalty of every overlap
+        used, so with no penalties it is the fewest segments, and a penalty of p is worth p
+        extra segments: an overlap that passes a constraint only relaxed, or lies off an
+        objective's optimum, is used when avoiding it would cost more than that.
 
         Candidates that are missing or stale are (re)generated first, on both levels.
         """
@@ -830,7 +840,7 @@ class Fragmentor:
 
         The overlaps are sorted by start and every edge runs forward, so one sweep in that
         order settles each vertex before it is used. An edge from i to j is the segment
-        [start_i, end_j); it carries weight 1 plus the extra_penalty of overlap j (0 for
+        [start_i, end_j); it carries weight EDGE_PRICE plus the extra_penalty of overlap j (0 for
         the end sentinel), so a path costs its segments plus the penalties of the overlaps
         it uses, and without penalties a shortest path is a shortest assembly.
 
@@ -855,7 +865,7 @@ class Fragmentor:
 
             window = slice(i + 1, stop)
             length = ends[window] - opened
-            weight = weights[i] + 1.0 + extra_penalty[window]
+            weight = weights[i] + EDGE_PRICE + extra_penalty[window]
             better = (length >= min_len) & (length <= max_len) & (weight < weights[window])
 
             improved = np.flatnonzero(better)

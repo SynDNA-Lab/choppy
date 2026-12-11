@@ -9,11 +9,13 @@ from choppy.constraints import (
     AbstractScorer,
     BoundaryMotif,
     Condition,
+    LinearPenalty,
     LocalHomology,
     MapStore,
     OverlapGrid,
 )
-from choppy.fragmentor import Candidates, Fragmentor, GapError, NoAssemblyError, Overlaps
+from choppy.fragmentor import (Candidates, EDGE_PRICE, Fragmentor, GapError, NoAssemblyError,
+                               Overlaps)
 
 
 @dataclass(frozen=True, eq=False)
@@ -158,10 +160,10 @@ def test_feasible_penalties_forbid_what_any_constraint_forbids():
     b = rng.random(ov.shape).astype(np.float16)
     ov.add_condition(const(fill=a, max_val=0.6))
     ov.add_condition(const(fill=b, min_val=0.3))
-    ov.add_condition(const(fill=np.ones(ov.shape), opt_val=0.0))  # objective only
+    ov.add_condition(const(fill=np.ones(ov.shape), opt_val=0.0))  # objective only: 1 off everywhere
     inside = ov.grid.ends <= ov.grid.seq_len  # past the end every score is NaN
     expected = inside & (a <= 0.6) & (b >= 0.3)
-    np.testing.assert_array_equal(ov.feasible_penalties(), np.where(expected, 0.0, np.inf))
+    np.testing.assert_array_equal(ov.feasible_penalties(), np.where(expected, 1.0, np.inf))
 
 
 def test_feasible_penalties_add_up_the_relaxed_ones():
@@ -1074,6 +1076,52 @@ def test_generated_candidates_carry_the_relaxed_penalties():
     for (s, e), p in zip(list(cands)[1:-1], cands.extra_penalty[1:-1]):
         assert p == penalty[ov.grid.cell(s, e)]
     assert set(cands.extra_penalty[1:-1].tolist()) == {0.0, 2.0}
+
+
+def test_generated_candidates_carry_the_objective_penalties_rounded():
+    ov = Overlaps(random_seq(200, seed=4), 10, 15)
+    fill = np.random.default_rng(4).random(ov.shape).astype(np.float16)
+    c = const(fill=fill, opt_val=0.0)
+    ov.add_condition(c)
+    cands = ov.generate_candidates(40)
+    penalty = c.feasible()
+    got = cands.extra_penalty[1:-1]
+    for (s, e), p in zip(list(cands)[1:-1], got):
+        assert p == np.round(penalty[ov.grid.cell(s, e)], 1)
+    assert len(set(got.tolist())) > 2  # the objective spreads them over several values
+
+
+def objective_on(ov, scores: dict) -> Condition:
+    """An objective at 0 scoring the given overlaps as given; every other score is NaN, so
+    every other overlap is forbidden."""
+    fill = np.full(ov.shape, np.nan)
+    for (s, e), v in scores.items():
+        fill[ov.grid.cell(s, e)] = v
+    c = const(fill=fill.astype(np.float16), opt_val=0.0)
+    ov.add_condition(c)
+    return c
+
+
+def test_thinning_keeps_the_overlap_closer_to_the_optimum():
+    # (0, 7) comes first in the grid, but (1, 7) is closer to the objective's optimum
+    ov = Overlaps("A" * 40, 5, 12, min_step=2)
+    objective_on(ov, {(0, 7): 0.5, (1, 7): 0.0})
+    assert list(ov.generate_candidates(5))[1:-1] == [(1, 7)]
+
+
+def test_thinning_takes_penalties_within_the_rounding_as_equal():
+    # 0.04 rounds to 0, so the two tie and the first one in the grid is kept
+    ov = Overlaps("A" * 40, 5, 12, min_step=2)
+    objective_on(ov, {(0, 7): 0.04, (1, 7): 0.0})
+    cands = ov.generate_candidates(5)
+    assert list(cands)[1:-1] == [(0, 7)] and cands.extra_penalty[1] == 0.0
+
+
+def test_chop_counts_a_segment_as_the_edge_price():
+    assert EDGE_PRICE == 1.0
+    f = Fragmentor(random_seq(300, seed=2), 10, 15, 80, 120)
+    weights, _ = f._shortest_path(np.array([0, 100, 300]), np.array([0, 110, 300]), 80, 220)
+    assert weights[-1] == 2 * EDGE_PRICE  # two segments, no penalties
 
 
 def test_add_relaxed_makes_the_candidates_stale():

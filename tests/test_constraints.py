@@ -18,6 +18,7 @@ from choppy.constraints import (
     BoundaryMotif,
     Condition,
     KmerHomology,
+    LinearPenalty,
     LocalCondition,
     LocalHomology,
     MapStore,
@@ -393,7 +394,6 @@ SMALL_GRID = OverlapGrid(seq_len=3, min_len=2, max_len=4)  # shape (2, 3)
         ({"max_val": 0.5}, [[1, 1, 1], [0, 0, 0]]),
         ({"min_val": 0.5}, [[0, 0, 1], [1, 1, 0]]),
         ({"min_val": 0.25, "max_val": 0.75}, [[0, 1, 1], [1, 0, 0]]),
-        ({"opt_val": 0.0}, [[1, 1, 1], [1, 1, 1]]),
     ],
 )
 def test_feasible_thresholds(kwargs, expected):
@@ -401,6 +401,85 @@ def test_feasible_thresholds(kwargs, expected):
     c.map.values[:] = VALUES  # bypass the past-end rule: this tests the thresholds alone
     np.testing.assert_array_equal(c.feasible(), np.where(np.array(expected, dtype=bool), 0.0, np.inf))
 
+
+
+# --------------------------------------------------------------------------- objectives
+
+
+def test_feasible_objective_charges_the_distance_from_opt_val():
+    c = bound(ConstScorer(), "AAA", SMALL_GRID, opt_val=0.25)
+    c.map.values[:] = VALUES
+    # LinearPenalty(1) by default; a NaN score cannot be used, so it is forbidden
+    np.testing.assert_array_equal(c.feasible(), [[0.25, 0.0, 0.25], [0.5, 0.75, np.inf]])
+
+
+def test_feasible_objective_uses_the_given_penalty():
+    c = bound(ConstScorer(), "AAA", SMALL_GRID, opt_val=0.5, penalty=lambda v, opt: (v - opt) ** 2)
+    c.map.values[:] = VALUES
+    np.testing.assert_array_equal(c.feasible(), [[0.25, 0.0625, 0.0], [0.0625, 0.25, np.inf]])
+
+
+def test_feasible_objective_adds_to_the_constraint_and_its_relaxed_penalty():
+    c = bound(ConstScorer(), "AAA", SMALL_GRID, max_val=0.5, opt_val=0.0, penalty=LinearPenalty(2.0))
+    c.map.values[:] = VALUES
+    c.add_relaxed(max_val=0.75, extra_penalty=3.0)
+    # passing outright still pays the objective; passing relaxed pays both; failing is inf
+    np.testing.assert_array_equal(c.feasible(), [[0.0, 0.5, 1.0], [4.5, np.inf, np.inf]])
+
+
+@pytest.mark.parametrize("start,end", [(10, 30), (None, 30), (10, None)])
+def test_feasible_objective_applies_inside_its_area_only(grid, start, end):
+    c = bound(ConstScorer(np.ones(grid.shape)), "A" * grid.seq_len, grid, opt_val=0.0,
+              start=start, end=end)
+    inside = in_area(grid, start, end)
+    past_end = grid.ends > grid.seq_len  # NaN there, so forbidden wherever the area takes it in
+    expected = np.where(inside, np.where(past_end, np.inf, 1.0), 0.0)
+    np.testing.assert_array_equal(c.feasible(), expected)
+
+
+def test_linear_penalty():
+    np.testing.assert_array_equal(LinearPenalty()(np.array([0.0, 1.0, 3.0]), 1.0), [1.0, 0.0, 2.0])
+    np.testing.assert_array_equal(LinearPenalty(0.5)(np.array([0.0, 4.0]), 1.0), [0.5, 1.5])
+    assert Condition(ConstScorer(), opt_val=0).penalty == LinearPenalty(1.0)
+
+
+@pytest.mark.parametrize("weight", [-1.0, np.nan, np.inf])
+def test_linear_penalty_refuses_a_weight_that_is_not_finite_and_positive(weight):
+    with pytest.raises(ValueError, match="weight"):
+        LinearPenalty(weight)
+
+
+@pytest.mark.parametrize(
+    "penalty,error,match",
+    [
+        (3, TypeError, "callable"),
+        (lambda v: v, TypeError, r"must take \(scores, opt_val\)"),
+        (lambda v, o: 1.0 if v > o else 0.0, ValueError, "failed on the scores"),  # not on arrays
+        (lambda v, o: 0.0, ValueError, "shape"),                                    # one number for all
+        (lambda v, o: v - o, ValueError, "negative"),
+        (lambda v, o: np.where(v > o, np.nan, 0.0), ValueError, "NaN"),
+        (lambda v, o: np.where(v > o, np.inf, 0.0), ValueError, "inf"),
+        (lambda v, o: np.abs(v - o) + 1, ValueError, "must be 0 there"),
+    ],
+)
+def test_a_penalty_that_is_not_one_is_refused_when_the_condition_is_made(penalty, error, match):
+    with pytest.raises(error, match=match):
+        Condition(ConstScorer(), opt_val=0.5, penalty=penalty)
+
+
+def test_a_penalty_is_checked_again_on_the_real_scores(grid):
+    # fine around opt_val, where it is tried first, but negative far from it
+    c = bound(ScaledScorer(np.ones(grid.shape), scale=500.0), "A" * grid.seq_len, grid, opt_val=0.0,
+              penalty=lambda v, o: np.where(v - o > 100, -1.0, np.abs(v - o)))
+    with pytest.raises(ValueError, match=r"negative value.* at the overlap \(0, 5\), score 500"):
+        c.feasible()
+
+
+def test_the_penalty_is_fixed_once_the_condition_is_made():
+    c = Condition(ConstScorer(), opt_val=0.0)
+    with pytest.raises(AttributeError, match="fixed"):
+        c.penalty = LinearPenalty(2.0)
+    assert c.penalty == LinearPenalty(1.0) and c.version == 0
 
 # --------------------------------------------------------------------------- condition area
 

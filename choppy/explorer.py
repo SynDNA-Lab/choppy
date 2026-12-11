@@ -66,7 +66,16 @@ CRITICAL = "#d03b3b"  # gaps and errors, always with a label
 # the lanes strip under a label of its own.
 STRICTER, LOOSER = CRITICAL, OPT
 FONT = "system-ui, -apple-system, 'Segoe UI', sans-serif"
-LANES = ("pass", "relaxed", "manual")  # the candidate lanes, top to bottom
+LANES = ("pass", "penalised", "manual")  # the candidate lanes, top to bottom
+# pass: generated with no penalty; penalised: generated with one, from a relaxed constraint
+# and/or an objective off its optimum; manual: added by hand
+# The penalised lane is coloured by how much its candidates cost, counted in segments (see
+# Fragmentor.chop): an ordinal ramp of one hue, light (cheap) to dark (dear), validated as
+# such on SURFACE. Violet, because no other mark of a block is. PENALTY_BINS are the upper
+# bounds of the first steps, each inclusive; the last step is everything above them.
+PENALTY_BINS = (0.2, 0.5, 1.0, 2.0)
+PENALTY_RAMP = ("#a49cff", "#8876fe", "#6f58e2", "#583ac3", "#4217a4")
+PENALTY_STEPS = tuple(f"≤ {b:g}" for b in PENALTY_BINS) + (f"> {PENALTY_BINS[-1]:g}",)
 MARGIN_LEFT, MARGIN_RIGHT = 72, 12
 PANEL_WIDTH = 340
 
@@ -400,7 +409,9 @@ class LevelExplorer:
         self._minima: dict[int, np.ndarray] = {}
         self._panels: dict[int, _ConditionPanel] = {}
         self._slots: dict[int, dict[int, int | None]] = {}  # condition -> relaxed id -> colour slot
-        self._lane_runs: dict[str, tuple] = {}
+        # lane -> its strokes, each (colour, step label, runs); one for pass and manual, one
+        # per PENALTY_RAMP step for penalised
+        self._lane_runs: dict[str, list[tuple[str, str, tuple]]] = {}
         self._gaps: list[tuple[int, int]] = []
         self._stale = level.candidates_stale
         self._syncing = False
@@ -645,16 +656,22 @@ class LevelExplorer:
         width = len(level.seq) + 1  # (start, end) -> one key
         m = level.manual
         m_starts, m_ends = m.starts[1:-1], m.ends[1:-1]
-        runs = {"manual": coverage(m_starts, m_ends)}
+        runs = {"manual": [(INK2, "", coverage(m_starts, m_ends))]}
         c = level.candidates
         if c is None:
-            runs["pass"] = runs["relaxed"] = coverage([], [])
+            runs["pass"] = [(INK2, "", coverage([], []))]
+            runs["penalised"] = []
             self._gaps = []
         else:
             starts, ends, penalty = c.starts[1:-1], c.ends[1:-1], c.extra_penalty[1:-1]
             generated = ~np.isin(starts * width + ends, m_starts * width + m_ends)
-            runs["pass"] = coverage(starts[generated & (penalty == 0)], ends[generated & (penalty == 0)])
-            runs["relaxed"] = coverage(starts[generated & (penalty != 0)], ends[generated & (penalty != 0)])
+            passing = generated & (penalty == 0)
+            runs["pass"] = [(INK2, "", coverage(starts[passing], ends[passing]))]
+            penalised = generated & (penalty != 0)
+            step = np.digitize(penalty, PENALTY_BINS, right=True)  # bins inclusive of their upper bound
+            runs["penalised"] = [(colour, f" {label}", coverage(starts[penalised & (step == k)],
+                                                                ends[penalised & (step == k)]))
+                                 for k, (colour, label) in enumerate(zip(PENALTY_RAMP, PENALTY_STEPS))]
             self._gaps = level.get_gapped_regions(self.max_len + 1)
         self._lane_runs = runs
         self._stale = level.candidates_stale
@@ -663,24 +680,28 @@ class LevelExplorer:
 
     def _lane_traces(self, k: int, i: int) -> list:
         """The candidate lanes of block k, each run of overlapping candidates one thick
-        stroke, and the hover targets of the gaps."""
+        stroke, and the hover targets of the gaps.
+
+        The penalised lane has a stroke per penalty step, drawn from the dearest to the
+        cheapest, so where the steps overlap the cheapest is on top: the colour at each
+        position is the lowest penalty a candidate there carries. Stale lanes are all MUTED."""
         _, _, lx, ly = _axes(k)
         common = dict(xaxis=lx, yaxis=ly, showlegend=False, hovertemplate="%{customdata}<extra></extra>")
         faded = self._stale and self.level.candidates is not None
         traces = []
         for y, lane in zip((2, 1, 0), LANES):
-            starts, ends, counts = self._lane_runs[lane]
-            if not starts.size:
-                continue
-            nan = np.full(starts.size, np.nan)
-            xs = np.column_stack([starts, (starts + ends) / 2, ends, nan]).ravel()
-            labels = [f"{lane}: [{s:,}, {e:,}) · {n:,} candidate{'' if n == 1 else 's'}"
-                      for s, e, n in zip(starts.tolist(), ends.tolist(), counts.tolist())]
-            hover = np.array([[t, t, t, None] for t in labels], dtype=object).ravel()
-            traces.append(go.Scatter(x=xs, y=np.where(np.isnan(xs), np.nan, y), mode="lines",
-                                     line=dict(color=MUTED if faded else INK2, width=8),
-                                     opacity=0.55 if faded else 1.0, customdata=hover,
-                                     meta=dict(block=i, kind="lanes"), **common))
+            for colour, step, (starts, ends, counts) in reversed(self._lane_runs[lane]):
+                if not starts.size:
+                    continue
+                nan = np.full(starts.size, np.nan)
+                xs = np.column_stack([starts, (starts + ends) / 2, ends, nan]).ravel()
+                labels = [f"{lane}{step}: [{s:,}, {e:,}) · {n:,} candidate{'' if n == 1 else 's'}"
+                          for s, e, n in zip(starts.tolist(), ends.tolist(), counts.tolist())]
+                hover = np.array([[t, t, t, None] for t in labels], dtype=object).ravel()
+                traces.append(go.Scatter(x=xs, y=np.where(np.isnan(xs), np.nan, y), mode="lines",
+                                         line=dict(color=MUTED if faded else colour, width=8),
+                                         opacity=0.55 if faded else 1.0, customdata=hover,
+                                         meta=dict(block=i, kind="lanes"), **common))
         if self._gaps:
             traces.append(go.Scatter(
                 x=[(a + b) / 2 for a, b in self._gaps], y=[1] * len(self._gaps), mode="markers",
@@ -794,6 +815,10 @@ class LevelExplorer:
             penalised = int((c.extra_penalty[1:-1] != 0).sum())
             line = (f"{c.n_overlaps:,} candidates ({penalised:,} with a penalty, "
                     f"{level.manual.n_overlaps:,} added by hand)")
+            if any(runs[0].size for _, _, runs in self._lane_runs.get("penalised", [])):
+                key = " ".join(f"<span style='color:{colour}'>■</span> {html.escape(label)}"
+                               for colour, label in zip(PENALTY_RAMP, PENALTY_STEPS))
+                line += f" · penalty (segments): {key}"
             if self._gaps:
                 shown = ", ".join(f"[{a:,}, {b:,})" for a, b in self._gaps[:5])
                 more = " …" if len(self._gaps) > 5 else ""

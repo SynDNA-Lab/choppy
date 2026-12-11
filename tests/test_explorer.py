@@ -16,6 +16,7 @@ from choppy.constraints import (  # noqa: E402
     AbstractScorer,
     BoundaryMotif,
     Condition,
+    LinearPenalty,
     LocalHomology,
     Relaxed,
 )
@@ -24,6 +25,7 @@ from choppy.explorer import (  # noqa: E402
     CRITICAL,
     LOOSER,
     MUTED,
+    PENALTY_RAMP,
     RELAXED,
     SCORE,
     STRICTER,
@@ -58,11 +60,13 @@ class BlockRegion(AbstractScorer):
 
 def fragmentor() -> Fragmentor:
     """1000 bp with three conditions: one blocking [300, 461), too long for any segment to
-    cross; GC ends; and an objective."""
+    cross; GC ends; and an objective, weightless so that the lanes show the constraints
+    alone (it would charge every GC-ended overlap)."""
     f = Fragmentor(random_seq(1000), **SEG)
     f.add_condition(Condition(BlockRegion(300, 461), max_val=0.5, name="block"))
     f.add_condition(Condition(BoundaryMotif("[GC]"), max_val=0, name="gc"))
-    f.add_condition(Condition(BoundaryMotif("A"), opt_val=0, name="ends in A"))
+    f.add_condition(Condition(BoundaryMotif("A"), opt_val=0, name="ends in A",
+                              penalty=LinearPenalty(0.0)))
     return f
 
 
@@ -72,7 +76,7 @@ def traces(ex, block=None, kind=None) -> list:
 
 
 def lane(ex, block: int, y: int):
-    """The stroke trace of one candidate lane of a block: pass 2, relaxed 1, manual 0."""
+    """The stroke trace of one candidate lane of a block: pass 2, penalised 1, manual 0."""
     found = [t for t in traces(ex, block, "lanes")
              if t.mode == "lines" and np.nanmax(np.asarray(t.y, dtype=float)) == y]
     return found[0] if found else None
@@ -421,7 +425,7 @@ def test_regenerate_draws_the_lanes_and_the_gaps():
     assert lane(ex, 0, 1) is None and lane(ex, 0, 0) is None  # nothing relaxed, nothing by hand
 
 
-def test_a_relaxation_fills_the_relaxed_lane_and_closes_the_gap():
+def test_a_relaxation_fills_the_penalised_lane_and_closes_the_gap():
     f = fragmentor()
     ex = f.explore()
     panel = ex.panel(0)
@@ -431,6 +435,34 @@ def test_a_relaxation_fills_the_relaxed_lane_and_closes_the_gap():
     ex.regenerate.click()
     assert ex._gaps == [] and "no gap is too long" in ex.status.value
     assert lane(ex, 0, 1) is not None
+
+
+def test_the_penalised_lane_is_coloured_by_penalty_step_cheapest_on_top():
+    f = Fragmentor(random_seq(1000), **SEG)
+    block = Condition(BlockRegion(300, 461), max_val=0.5, name="block")
+    f.add_condition(block)
+    f.add_condition(Condition(BoundaryMotif("[GC]"), max_val=0, name="gc"))
+    # every GC-ended overlap is 1 off this optimum: 0.3, the "≤ 0.5" step
+    f.add_condition(Condition(BoundaryMotif("A"), opt_val=0, name="ends in A", penalty=LinearPenalty(0.3)))
+    block.add_relaxed(max_val=1, extra_penalty=10, start=250, end=520)  # 10.3 there: "> 2"
+    ex = f.explore()
+    ex.regenerate.click()
+
+    strokes = [t for t in traces(ex, 0, "lanes") if t.mode == "lines" and np.nanmax(np.asarray(t.y, float)) == 1]
+    assert [t.line.color for t in strokes] == [PENALTY_RAMP[-1], PENALTY_RAMP[1]]  # dearest drawn first
+    assert all(label is None or label.startswith("penalised > 2") for label in strokes[0].customdata)
+    assert all(label is None or label.startswith("penalised ≤ 0.5") for label in strokes[1].customdata)
+    assert lane(ex, 0, 2) is None  # every candidate pays the objective
+    assert "penalty (segments)" in ex.status.value and PENALTY_RAMP[0] in ex.status.value
+
+    ex.panel(1).fields["max_val"].value = "1"  # stale: every lane fades to MUTED
+    assert {t.line.color for t in traces(ex, 0, "lanes") if t.mode == "lines"} == {MUTED}
+
+
+def test_no_penalty_key_without_penalised_candidates():
+    ex = fragmentor().explore()
+    ex.regenerate.click()
+    assert "penalty (segments)" not in ex.status.value
 
 
 def test_adding_and_removing_a_candidate_by_hand():
