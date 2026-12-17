@@ -85,24 +85,37 @@ profile. Field: `max_range`.
 ### `OverlapProfile` (dataclass)
 
 One profiler's ranges over a grid: the local counterpart of `OverlapMap`. Fields:
-`profiler`, `grid`, `state`, `rows` (`{level: (lo, hi)}`), `cells` (per-level cell cache).
+`profiler`, `grid`, `state`, `rows` (`{level: (lo, hi)}`), `reaches` (per-level cell cache).
 
 - `levels`: the levels built so far. They are grown on demand, never declared, so a
   profile holds exactly the levels its conditions have asked for.
 - `ensure(level)`: builds the missing rows. Each is one shifted comparison over the sort
   in `state`, so growth never re-does the expensive part. A level whose row equals the one
   below found no further violation anywhere, so every deeper level reuses that row.
-- `positions(max_val)` / `cell_ranges(max_val)`: the range per position, or per grid cell.
-  A cell's range is the intersection of the ranges of the positions its overlap holds (a
-  running max of `lo` and min of `hi` along the length axis, as `KmerHomology._fill`
-  accumulates its worst score), then `max_range` either way **measured from the overlap's
-  own edges**. An overlap too short to hold a whole position keeps the whole sequence.
-  Note that `hi` therefore *grows* with the overlap length, while the intersection alone
-  would only shrink.
+- `positions(max_val)`: the range per profiled position.
+- `cell_reach(max_val)`: `(back, forward)` per grid cell — the longest piece that can end
+  on the overlap and the longest that can start on it, the overlap included, so
+  `back = end - lo` and `forward = hi - start`. A cell's range is the intersection of the
+  ranges of the positions its overlap holds (a running max of `lo` and min of `hi` along
+  the length axis, as `KmerHomology._fill` accumulates its worst score); an overlap too
+  short to hold a whole position keeps the whole sequence. Both reaches are capped at
+  `max_range`, and **a capped value means "nothing bounds this side as far as the profiler
+  looked"**. This is the form a profile keeps, cached per level and stored in the smallest
+  dtype that holds the cap (`_reach_dtype`: `uint16` under 65536) — a quarter of the
+  absolute positions it replaces.
+- `to_range(back, forward)` / `cell_ranges(max_val)`: the same answer as absolute
+  positions, derived on each call and **not** cached. A side left at `max_range` reports
+  the sequence edge, `0` or `seq_len`: nothing bounds it within the horizon, the horizon is
+  the span of the piece the overlap has to sit in, so no border that piece could take lies
+  outside the range — it constrains nothing, exactly as the whole sequence does. That
+  keeps "unbounded" a single value instead of one drifting with the overlap's own position
+  and length.
 - `n_positions`: how many positions are profiled (`seq_len - unit + 1`).
 - `reach(max_val, a, b)`: `(back, forward)` per position — the slack on each side of the
-  position's own span, bounded by `max_range` exactly as `cell_ranges` bounds an overlap,
-  so it is the range of a window holding that one position. `back <= 0 <= forward`.
+  position's own span, *clipped* to `±max_range` rather than saturated, so it is the range
+  of a window holding that one position. `back <= 0 <= forward`. It feeds `plot_reach`,
+  where flattening at the horizon is what makes the curve readable; `cell_reach` is the one
+  the assembly reads, and it saturates instead.
 - `plot_reach(max_val, a, b, ax, neighbours, label)`: the two-sided picture — forward above
   the axis, back below it, flat at ±`max_range` where nothing bounds a position and dipping
   towards 0 where a violation closes in; a dip on **both** sides at once is a position no
@@ -112,7 +125,7 @@ One profiler's ranges over a grid: the local counterpart of `OverlapMap`. Fields
   goes in one strip above the points (`_reach_legend`), since the bands leave the middle of
   the plot, where the dips are, as the only place `loc="best"` would pick.
 - `view(grid)`: the same `rows` object on a sub-grid, so a level built through either
-  profile is in hand for both; `cells` belongs to the grid and is not shared.
+  profile is in hand for both; `reaches` belongs to the grid and is not shared.
 
 ### `Condition` (dataclass, `eq=False`)
 
@@ -197,14 +210,17 @@ already means "looser".
   up because both call sites go through `self`.
 - `add_relaxed(...)`: requires `max_val` (left `None` it would follow the main one and
   change nothing) and refuses `min_val`.
-- `_fits(lo, hi, min_edge_len)`: the cells whose range leaves room for a segment or
-  fragment of `min_edge_len` on **either** side — the fragment ending on the overlap and
-  the one starting on it both have to fit.
+- `_fits(back, forward, min_edge_len)` *(static)*: the cells whose reach leaves room for a
+  segment or fragment of `min_edge_len` on **either** side — the fragment ending on the
+  overlap and the one starting on it both have to fit.
 - `applied_ranges(min_edge_len)`: `(penalties, lo, hi)`. The penalties are as
   `Condition.feasible` gives them; the range is the one of the version that *admitted* the
   overlap, since an overlap admitted only by a relaxed ceiling is usable over that wider
   range. An overlap outside the area, **or forbidden**, claims no range and reports the
-  whole sequence.
+  whole sequence. The versions are compared in `cell_reach`'s form — a capped reach is the
+  "claims nothing" default — and only the answer is turned back into positions, once.
+  Raises when `min_edge_len > max_range`: the profiler cannot see far enough to admit any
+  overlap at all.
 - `feasible(min_edge_len)`: the penalties of `applied_ranges`; `min_edge_len` is required.
 - `row_minima`: raises — there is no score per overlap. `applied_ranges` gives the ranges
   and `profile.reach` how far each position reaches.
@@ -289,8 +305,9 @@ level *n* is the *n*-th nearest copy on each side.
 - `_level_boundaries(state, n)`: compares that order with itself shifted by `n` — matching
   keys `n` ranks apart are the *n*-th previous and next copy. The range of a position is
   `[p + 1, q + kmer - 1)`, so it may hold up to `kmer - 1` bases of a copy but never a
-  whole one. Copies are found wherever they are; `max_range` bounds the range of an
-  overlap, not the search.
+  whole one. Copies are found wherever they are; `max_range` bounds the reach of an
+  overlap, not the search, so a copy just beyond it still shows up here and is saturated
+  away in `cell_reach`.
 
 *(`PolyX` is commented out and marked TODO.)*
 
@@ -316,8 +333,11 @@ Sorted parallel arrays of candidate overlaps: `starts`, `ends`, `extra_penalty`,
 `range_start` / `range_end` are the stretch the candidate stays usable in, as the local
 conditions left it: a fragment or segment using the overlap has to lie inside
 `[range_start, range_end)`. The default, and what a hand-added overlap gets, is the whole
-sequence, which constrains nothing. **Nothing reads it yet** — `chop` still assembles on
-the lengths and the penalties alone.
+sequence, which constrains nothing — and so, since `OverlapProfile.to_range` saturates, is
+what a generated candidate gets on a side no copy bounds within the horizon. A side is
+binding exactly when `range_start > 0` or `range_end < seq_len`; the *width* is not the
+test, since one bound side and one free side can still span almost the whole sequence.
+**Nothing reads it yet** — `chop` still assembles on the lengths and the penalties alone.
 
 - `__init__(seq_len, starts, ends, extra_penalty, range_start, range_end)`: sets up the
   sentinels, then calls `add`.

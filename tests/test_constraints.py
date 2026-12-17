@@ -1452,14 +1452,55 @@ def test_profile_cell_ranges_intersect_the_positions_of_the_overlap(min_len, max
             assert cell_hi[i, j] == min((hi_pos[x] for x in xs), default=n)
 
 
-def test_profile_cell_ranges_reach_max_range_from_the_overlaps_own_edges():
+def test_profile_cell_reach_stops_at_max_range_and_the_range_saturates_there():
     n, reach = 400, 50
     grid = OverlapGrid(n, 10, 30)
-    seq = random_seq(n, seed=7)  # no 12-mer repeats by chance, so only the clip bounds it
-    lo, hi = LocalHomology(max_range=reach, kmer=12).build_profile(seq, grid).cell_ranges(0)
-    np.testing.assert_array_equal(lo, np.broadcast_to(np.maximum(grid.starts - reach, 0),
-                                                      grid.shape))
-    np.testing.assert_array_equal(hi, np.minimum(grid.ends + reach, n))
+    seq = random_seq(n, seed=7)  # no 12-mer repeats by chance, so nothing bounds a cell
+    p = LocalHomology(max_range=reach, kmer=12).build_profile(seq, grid)
+
+    # the reach of each side stops at the horizon, or at the sequence edge before it
+    back, forward = p.cell_reach(0)
+    np.testing.assert_array_equal(back, np.minimum(grid.ends, reach))
+    np.testing.assert_array_equal(forward, np.broadcast_to(np.minimum(n - grid.starts, reach),
+                                                           grid.shape))
+    # and a side the horizon alone bounds constrains nothing, so it reads as the edge
+    lo, hi = p.cell_ranges(0)
+    np.testing.assert_array_equal(lo, np.zeros(grid.shape, dtype=np.int64))
+    np.testing.assert_array_equal(hi, np.full(grid.shape, n))
+
+
+def test_a_copy_beyond_max_range_leaves_that_side_unbounded():
+    kmer, at, length, n = 8, 200, 40, 1200
+    far = 600                                    # the copy, well past the near horizon
+    seq = list(random_seq(n, seed=3))
+    seq[far:far + length] = seq[at:at + length]
+    seq, grid = "".join(seq), OverlapGrid(n, 20, 30)
+    held = grid.cell(at, at + 20)                # an overlap sitting in the first copy
+
+    near, wide = (LocalHomology(max_range=r, kmer=kmer).build_profile(seq, grid)
+                  for r in (far - at - 100, far - at + 100))
+    # the copy is the same copy; only whether the profiler looked far enough differs
+    assert wide.cell_ranges(0)[1][held] == far + kmer - 1
+    assert near.cell_ranges(0)[1][held] == n
+
+
+@pytest.mark.parametrize("max_range, dtype", [(1000, np.uint16), (2 ** 16, np.int32)])
+def test_profile_keeps_its_reaches_in_the_smallest_dtype_that_holds_them(max_range, dtype):
+    n = max_range + 200
+    grid = OverlapGrid(n, 10, 11)
+    p = LocalHomology(max_range=max_range, kmer=12).build_profile(random_seq(n, seed=2), grid)
+    assert all(a.dtype == dtype for a in p.cell_reach(0))
+    # the reaches are what a profile keeps; the positions are derived and not cached
+    assert list(p.reaches) == [1]
+    assert all(a.dtype == np.int64 for a in p.cell_ranges(0))
+
+
+def test_a_local_condition_refuses_a_horizon_shorter_than_a_shortest_edge():
+    c = local(random_seq(200), OverlapGrid(200, 8, 12),
+              LocalHomology(max_range=40, kmer=4), max_val=0)
+    c.applied_ranges(40)                                   # just far enough
+    with pytest.raises(ValueError, match="cannot see far enough"):
+        c.applied_ranges(41)
 
 
 def test_profile_view_shares_its_rows_and_agrees_with_the_slice():

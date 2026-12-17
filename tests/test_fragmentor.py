@@ -1259,9 +1259,12 @@ def test_generated_candidates_carry_the_range_of_the_local_condition():
 
 
 def test_two_local_conditions_intersect_their_ranges():
-    seq = planted()
+    # the copy is 300 bp on: far enough that an overlap on it still holds a 100 bp
+    # fragment either way, so the bound is kept rather than forbidding the overlap
+    seq = planted(copy_at=900)
     ov = Overlaps(seq, 20, 30)
-    wide, narrow = local(max_range=400, kmer=8, max_val=1), local(max_range=120, kmer=8, max_val=1)
+    # the same copy, seen by one profiler and past the other's horizon
+    wide, narrow = local(max_range=400, kmer=8, max_val=0), local(max_range=120, kmer=8, max_val=0)
     ov.add_condition(wide)
     ov.add_condition(narrow)
     c = ov.generate_candidates(100)
@@ -1272,7 +1275,11 @@ def test_two_local_conditions_intersect_their_ranges():
         i, j = ov.grid.cell(start, end)
         assert got_lo == max(wide_lo[i, j], narrow_lo[i, j])
         assert got_hi == min(wide_hi[i, j], narrow_hi[i, j])
-    assert np.any(c.range_end[1:-1] < 1200)
+    # not vacuous: both sides are really bounded somewhere, and only the wider profiler
+    # sees the copy, so the intersection is its range and not the narrow one's
+    assert np.any(c.range_start[1:-1] > 0) and np.any(c.range_end[1:-1] < len(seq))
+    bounded = (wide_hi < len(seq)) & ov.grid.edge_mask(100)
+    assert bounded.any() and np.all(narrow_hi[bounded] == len(seq))
 
 
 def test_a_local_condition_forbids_only_the_overlaps_whose_range_is_too_tight():

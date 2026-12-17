@@ -301,8 +301,18 @@ class AbstractProfiler(ABC):
         A position with no violation at that level at all keeps the whole sequence,
         0 and seq_len, which bounds nothing when the ranges are intersected.  max_range
         is not applied here: it is measured from an overlap's own edges, so
-        OverlapProfile.cell_ranges applies it once the positions have been intersected.
+        OverlapProfile.cell_reach applies it once the positions have been intersected.
         """
+
+
+def _reach_dtype(cap: int) -> type:
+    """The smallest dtype that holds a reach capped at cap.
+
+    The per-cell reaches are the one thing a profile keeps per grid, so they are stored
+    small: a cap of a few thousand bases (max_range is the span of a co-assembled piece)
+    fits in two bytes, a quarter of the absolute positions they replace.
+    """
+    return np.uint16 if cap < 2 ** 16 else np.int32
 
 
 def _reach_legend(ax):
@@ -324,17 +334,18 @@ class OverlapProfile:
     rows holds the boundaries per level, {level: (lo, hi)}, each an int64 array of
     absolute positions with one entry per profiled position. They are built on demand by
     ensure and kept, so a profile holds exactly the levels its conditions have asked for.
-    cell_ranges turns a threshold into the range of every cell of the grid.
+    cell_reach turns a threshold into the reach of every cell of the grid, and cell_ranges
+    into the absolute range.
 
     The rows do not depend on the overlap lengths, only on the sequence, so every view of
-    this profile shares them (and the growth of them); only the per-cell ranges are built
+    this profile shares them (and the growth of them); only the per-cell reaches are built
     per grid.
     """
     profiler: AbstractProfiler
     grid: OverlapGrid
     state: object = field(repr=False)
     rows: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict, repr=False)
-    cells: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict, repr=False)
+    reaches: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict, repr=False)
 
     @property
     def levels(self) -> list[int]:
@@ -366,26 +377,55 @@ class OverlapProfile:
         """The range of every profiled position at the threshold max_val."""
         return self.ensure(self.profiler.level_of(max_val))
 
-    def cell_ranges(self, max_val: float) -> tuple[np.ndarray, np.ndarray]:
-        """The range of every cell of the grid at the threshold max_val, as (lo, hi), both
-        shaped like the grid.
+    def cell_reach(self, max_val: float) -> tuple[np.ndarray, np.ndarray]:
+        """How far the range of every cell of the grid reaches at the threshold max_val,
+        as (back, forward), both shaped like the grid.
 
-        An overlap is only as clean as its worst position, so its range is the
-        intersection of the ranges of the positions it holds, and then max_range of the
-        profiler either way: it looked no further, so nothing beyond that is claimed.
-        Cached per level, so conditions on one threshold share the work.
+        Each is measured from the overlap's far edge, so it is the longest piece that can
+        end on the overlap (back) or start on it (forward), the overlap included:
+        back = end - lo and forward = hi - start. An overlap is only as clean as its worst
+        position, so its range is the intersection of the ranges of the positions it
+        holds.
+
+        Both are capped at the profiler's max_range, and a capped value means "nothing
+        bounds this side as far as the profiler looked". Cached per level, so conditions
+        on one threshold share the work; this compact form is what a profile keeps, and
+        cell_ranges derives the positions from it.
         """
         level = self.profiler.level_of(max_val)
-        ranges = self.cells.get(level)
-        if ranges is None:
+        reach = self.reaches.get(level)
+        if reach is None:
             lo, hi = self._cell_ranges(*self.ensure(level))
-            reach = self.profiler.max_range
-            # measured from the overlap, not from one of its positions: an overlap with no
-            # violation within reach keeps exactly [start - reach, end + reach)
-            ranges = (np.maximum(lo, self.grid.starts - reach),
-                      np.minimum(hi, self.grid.ends + reach))
-            self.cells[level] = ranges
-        return ranges
+            cap = self.profiler.max_range
+            dtype = _reach_dtype(cap)
+            reach = (np.minimum(self.grid.ends - lo, cap).astype(dtype),
+                     np.minimum(hi - self.grid.starts, cap).astype(dtype))
+            self.reaches[level] = reach
+        return reach
+
+    def to_range(self, back: np.ndarray, forward: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The reaches of cell_reach as absolute positions (lo, hi), shaped like the grid.
+
+        A side the profiler left at max_range is reported as the sequence edge, 0 or
+        seq_len. Nothing bounds it within the horizon, and the horizon is the span of the
+        piece the overlap has to sit in, so no border that piece could take lies outside
+        the range: it constrains nothing, exactly as the whole sequence does. Saying so
+        plainly, instead of handing back the horizon, keeps "unbounded" a single value
+        rather than one that drifts with the overlap's own position and length.
+        """
+        cap = self.profiler.max_range
+        lo = np.where(back >= cap, 0, self.grid.ends - back)
+        hi = np.where(forward >= cap, self.grid.seq_len, self.grid.starts + forward)
+        return lo, hi
+
+    def cell_ranges(self, max_val: float) -> tuple[np.ndarray, np.ndarray]:
+        """The range of every cell of the grid at the threshold max_val, as (lo, hi), both
+        shaped like the grid (see cell_reach and to_range).
+
+        Derived on each call, not cached: these are the wide arrays the reaches stand in
+        for.
+        """
+        return self.to_range(*self.cell_reach(max_val))
 
     def _cell_ranges(self, lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Intersect the per-position ranges over every cell: a running max of lo and min
@@ -512,7 +552,7 @@ class OverlapProfile:
         """This profile seen through grid, a sub-grid of its own (see OverlapGrid.slices).
 
         The rows are the same objects, not copies, so a level built through either profile
-        is in hand for both; the per-cell ranges belong to the grid and are not shared.
+        is in hand for both; the per-cell reaches belong to the grid and are not shared.
         """
         self.grid.slices(grid)  # raises unless grid fits this one
         return OverlapProfile(self.profiler, grid, self.state, self.rows)
@@ -1154,10 +1194,12 @@ class LocalCondition(Condition):
         self._check_level(max_val, "Relaxed max_val")
         return super().add_relaxed(None, max_val, extra_penalty, start, end)
 
-    def _fits(self, lo: np.ndarray, hi: np.ndarray, min_edge_len: int) -> np.ndarray:
-        """The cells whose range [lo, hi) leaves room for a segment or fragment of
-        min_edge_len on either side of the overlap."""
-        return (self.grid.ends - lo >= min_edge_len) & (hi - self.grid.starts >= min_edge_len)
+    @staticmethod
+    def _fits(back: np.ndarray, forward: np.ndarray, min_edge_len: int) -> np.ndarray:
+        """The cells whose reach leaves room for a segment or fragment of min_edge_len on
+        either side of the overlap: the piece ending on it and the one starting on it both
+        have to fit (see OverlapProfile.cell_reach, where both are measured)."""
+        return (back >= min_edge_len) & (forward >= min_edge_len)
 
     def applied_ranges(self, min_edge_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The penalty of each overlap and the range it keeps, as (penalties, lo, hi) over
@@ -1172,6 +1214,10 @@ class LocalCondition(Condition):
         range, and saying otherwise would hand the assembly a range the overlap does not
         have. An overlap outside the area, or forbidden, keeps the whole sequence, since
         this condition says nothing about it.
+
+        The versions are compared in reach rather than in positions (see
+        OverlapProfile.cell_reach), which is the form the profile keeps, so only the
+        answer is turned back into positions.
         """
         if self.map is None:
             raise ValueError("Condition must be bound to a profile before applied_ranges")
@@ -1181,27 +1227,35 @@ class LocalCondition(Condition):
                 f"feasible only if its range holds a shortest segment or fragment on "
                 f"either side of it"
             )
+        cap = self.scorer.max_range
+        if min_edge_len > cap:
+            raise ValueError(
+                f"The local condition {self.label!r} looks {cap} bp around an overlap, "
+                f"less than min_edge_len ({min_edge_len}): it cannot see far enough to "
+                f"admit any overlap at all. Raise its max_range to at least {min_edge_len}."
+            )
         grid = self.grid
         penalties = np.full(grid.shape, np.inf)
-        lo = np.zeros(grid.shape, dtype=np.int64)
-        hi = np.full(grid.shape, grid.seq_len, dtype=np.int64)
+        # a capped reach claims nothing, which is what an overlap no version admits keeps
+        back = np.full(grid.shape, cap, dtype=_reach_dtype(cap))
+        forward = np.full(grid.shape, cap, dtype=_reach_dtype(cap))
 
         # sorted largest penalty first, so where several pass the smallest is written last
         for _, _r_min, r_max, r_penalty, r_start, r_end in self.relaxed:
             # a relaxed ceiling left None follows the main one, as it is now
-            r_lo, r_hi = self.map.cell_ranges(self.upper if r_max is None else r_max)
-            passes = self._fits(r_lo, r_hi, min_edge_len) \
+            r_back, r_fwd = self.map.cell_reach(self.upper if r_max is None else r_max)
+            passes = self._fits(r_back, r_fwd, min_edge_len) \
                 & grid.edge_mask(grid.min_len, r_start, r_end)
             penalties[passes] = r_penalty
-            lo[passes], hi[passes] = r_lo[passes], r_hi[passes]
+            back[passes], forward[passes] = r_back[passes], r_fwd[passes]
 
-        main_lo, main_hi = self.map.cell_ranges(self.upper)
-        passes = self._fits(main_lo, main_hi, min_edge_len)
+        main_back, main_fwd = self.map.cell_reach(self.upper)
+        passes = self._fits(main_back, main_fwd, min_edge_len)
         outside = ~grid.edge_mask(grid.min_len, self.start, self.end)
         penalties[passes | outside] = 0.0
-        lo[passes], hi[passes] = main_lo[passes], main_hi[passes]
-        lo[outside], hi[outside] = 0, grid.seq_len
-        return penalties, lo, hi
+        back[passes], forward[passes] = main_back[passes], main_fwd[passes]
+        back[outside], forward[outside] = cap, cap
+        return penalties, *self.map.to_range(back, forward)
 
     def feasible(self, min_edge_len: int | None = None) -> np.ndarray:
         """Penalty of each overlap under this condition (see applied_ranges).
@@ -1571,9 +1625,9 @@ class LocalHomology(AbstractProfiler):
         """The range of every k-mer start at level: out to its level-th nearest copy on
         each side, or the whole sequence where it has no level-th copy at all.
 
-        The copies are found wherever they are; max_range bounds the range of an overlap,
-        not the search (see OverlapProfile.cell_ranges), so a copy just beyond it still
-        shows up here and is simply clipped away there.
+        The copies are found wherever they are; max_range bounds the reach of an overlap,
+        not the search (see OverlapProfile.cell_reach), so a copy just beyond it still
+        shows up here and is simply saturated away there.
         """
         seq_len, keys, order = state
         lo = np.zeros(len(order), dtype=np.int64)
