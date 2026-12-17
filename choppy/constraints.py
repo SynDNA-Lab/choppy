@@ -7,6 +7,8 @@ import numpy as np
 from Bio import SeqIO
 import re
 
+from choppy.records import parse_sequence_files
+
 ALPHABET = "ACGT"
 
 def reverse_complement(seq: str) -> str:
@@ -1476,6 +1478,19 @@ class BackgroundKmers:
         sequences = [str(record.seq).upper() for record in SeqIO.parse(fasta, "fasta")]
         keys, counts = cls.encode_seqs(sequences, kmer)
         return cls(kmer=kmer, keys=keys, counts=counts)
+
+    @classmethod
+    def from_files(cls, paths, kmer: int) -> "BackgroundKmers":
+        """Count the kmers of every record of one or more GenBank or FASTA files.
+
+        from_fasta reads FASTA only, which a background often is not: it is usually a
+        genome as FASTA together with the vector the pieces go into, kept as GenBank.
+        """
+        cls._check_kmer(kmer)
+        records = parse_sequence_files(paths)
+        if not records:
+            raise ValueError(f"No sequence record in {paths!r}")
+        return cls.from_seqs([str(record.seq) for record in records], kmer)
 
     @classmethod
     def load(cls, path: str) -> "BackgroundKmers":
