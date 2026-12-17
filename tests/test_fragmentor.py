@@ -262,6 +262,77 @@ def test_thin_result_respects_min_step(step):
         assert cand in kept or any(manhattan(cand, k) < step for k in kept)
 
 
+# --------------------------------------------------- thinning against the local ranges
+
+
+def roomy(ov, **per_cell):
+    """Room arrays for _thin: (back, forward) in steps, given per overlap."""
+    back, forward = (np.zeros(ov.shape, dtype=np.int32) for _ in range(2))
+    for overlap, (b, f) in per_cell.items():
+        cell = ov.grid.cell(*(int(x) for x in overlap.split("_")))
+        back[cell], forward[cell] = b, f
+    return back, forward
+
+
+def test_room_counts_whole_steps_of_a_span_capped_at_max_span():
+    ov = Overlaps(planted(copy_at=900), 20, 30, min_step=10)
+    ov.add_condition(local(max_range=400, kmer=8, max_val=0))
+    _, lo, hi = ov._penalties_and_ranges(100)
+
+    back, forward = ov._room(lo, hi, 250)
+    np.testing.assert_array_equal(back, np.minimum(ov.grid.ends - lo, 250) // 10)
+    np.testing.assert_array_equal(forward, np.minimum(hi - ov.grid.starts, 250) // 10)
+    # the cap bites, so room to spare past it counts the same however much there is
+    assert back.max() == 25 and np.mean(back == 25) > 0.5
+
+
+def test_room_is_nothing_to_compare_without_a_local_condition():
+    ov = Overlaps("ACGT" * 20, 5, 12, min_step=2)
+    ov.add_condition(motif("[GC]", max_val=0))
+    _, lo, hi = ov._penalties_and_ranges(10)
+    assert ov._room(lo, hi, 40) is None
+
+
+def test_thin_keeps_a_neighbour_that_reaches_further_the_other_way():
+    # neither represents the other: one leaves more room behind it, the other ahead
+    ov = Overlaps("A" * 40, 5, 12, min_step=2)
+    mask = np.zeros(ov.shape, bool)
+    mask[ov.grid.cell(0, 7)] = mask[ov.grid.cell(0, 8)] = True
+    room = roomy(ov, **{"0_7": (10, 2), "0_8": (2, 10)})
+    assert kept_overlaps(ov, ov._thin(penalties_of(mask), room)) == [(0, 7), (0, 8)]
+
+
+def test_thin_drops_a_neighbour_with_no_more_room_either_way():
+    ov = Overlaps("A" * 40, 5, 12, min_step=2)
+    mask = np.zeros(ov.shape, bool)
+    mask[ov.grid.cell(0, 7)] = mask[ov.grid.cell(0, 8)] = True
+    room = roomy(ov, **{"0_7": (10, 10), "0_8": (2, 2)})
+    assert kept_overlaps(ov, ov._thin(penalties_of(mask), room)) == [(0, 7)]
+
+
+def test_thin_keeps_a_dearer_neighbour_that_leaves_more_room():
+    """The point of thinning against the ranges: a junction that costs a penalty but
+    leaves the assembly more room is not represented by a cheaper, tighter one."""
+    ov = Overlaps("A" * 40, 5, 12, min_step=2)
+    penalties = np.full(ov.shape, np.inf)
+    penalties[ov.grid.cell(0, 7)] = 0.0        # cheap, and hemmed in
+    penalties[ov.grid.cell(0, 8)] = 0.5        # dearer, with room to spare
+    room = roomy(ov, **{"0_7": (2, 2), "0_8": (10, 10)})
+    assert kept_overlaps(ov, ov._thin(penalties.copy(), room)) == [(0, 7), (0, 8)]
+    # without the ranges to tell them apart, the cheaper one stands for both
+    assert kept_overlaps(ov, ov._thin(penalties.copy())) == [(0, 7)]
+
+
+def test_thin_lets_the_roomiest_overlap_of_a_neighbourhood_be_the_one_kept():
+    ov = Overlaps("A" * 40, 5, 12, min_step=2)
+    mask = np.zeros(ov.shape, bool)
+    mask[ov.grid.cell(0, 7)] = mask[ov.grid.cell(0, 8)] = True
+    # the second has more room both ways, so it is picked first and the first is dropped,
+    # the other way round from the scan order a bare penalty tie would leave
+    room = roomy(ov, **{"0_7": (2, 2), "0_8": (10, 10)})
+    assert kept_overlaps(ov, ov._thin(penalties_of(mask), room)) == [(0, 8)]
+
+
 # ------------------------------------------------------------------ candidates
 
 

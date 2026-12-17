@@ -379,8 +379,11 @@ class LevelExplorer:
 
     level is the Overlaps edited; lengths is (min_len, max_len) of the segments (or
     fragments) its overlaps join, which candidate generation and the gaps need; name is
-    "segment" or "fragment", for the texts. show, a and b are those of Fragmentor.explore,
-    as is row_height. Works on a bare Overlaps as well.
+    "segment" or "fragment", for the texts. max_span is the longest piece a local range has
+    to hold, a segment on either level, which thinning needs (see Overlaps.generate_candidates);
+    left None the level stands in for it, so pass Fragmentor's max_segment_len to regenerate
+    here exactly as chop would. show, a and b are those of Fragmentor.explore, as is
+    row_height. Works on a bare Overlaps as well.
 
     It displays as the notebook widget it is built around (widget). refresh() re-reads
     everything from the live objects, after changes made outside the explorer.
@@ -388,9 +391,10 @@ class LevelExplorer:
 
     def __init__(self, level: Overlaps, lengths: tuple[int, int], name: str = "segment",
                  show: int | str | list[int | str] | None = None, a: int = 0, b: int | None = None,
-                 row_height: int = 280):
+                 row_height: int = 280, max_span: int | None = None):
         self.level = level
         self.min_len, self.max_len = lengths
+        self.max_span = max_span
         self.name = name
         if row_height < MIN_ROW_HEIGHT:
             raise ValueError(f"row_height must be at least {MIN_ROW_HEIGHT} px, got {row_height}")
@@ -951,7 +955,8 @@ class LevelExplorer:
         self.say(info="regenerating the candidates…")
         began = time.perf_counter()
         try:
-            error, warned = _attempt(lambda: self.level.generate_candidates(self.min_len))
+            error, warned = _attempt(
+                lambda: self.level.generate_candidates(self.min_len, self.max_span))
         finally:
             self.regenerate.disabled = False
         if error:

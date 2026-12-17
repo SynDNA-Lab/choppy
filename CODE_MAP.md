@@ -381,13 +381,31 @@ they were built from, and the generation's `own` candidates before the manual me
 - `_penalties_and_ranges(min_edge_len)`: those penalties plus the range every overlap is
   left with — the **intersection** of the local constraints' ranges (`lo = max`,
   `hi = min`), the whole sequence when there are none.
-- `_thin(penalties)`: greedily, smallest penalty first, keeps a feasible cell and sets
-  its neighbours within `min_step` (Manhattan distance in start/end, both directions) to
-  `inf`. The penalties include the objectives', so it keeps the overlaps nearer the optimum.
-- `generate_candidates(min_edge_len)`: `_penalties_and_ranges`, `inf` outside
-  `grid.edge_mask`, rounded to `PENALTY_DECIMALS` (1), then `_thin`, then `grid.overlap`, then `Candidates` with the
+- `_room(lo, hi, max_span)`: `(back, forward)` per cell — how far a piece ending on the
+  overlap may start before its end and one starting on it may end past its start, **capped
+  at `max_span`** (the longest piece a range has to hold: a segment, on either level) and
+  counted in whole `min_step`s. The cap is what makes an unbounded overlap compare equal to
+  its unbounded neighbours instead of drifting with its own position; the step is what
+  keeps a one-base difference from counting. `None` when no condition is local, there being
+  nothing to compare.
+- `_thin(penalties, room=None)`: greedily — smallest penalty first, then most room, then by
+  start and end — keeps a feasible cell and sets the neighbours **it dominates** within
+  `min_step` (Manhattan distance in start/end, both directions) to `inf`: those whose
+  `room` leaves a piece no more space on either side. A neighbour that reaches further one
+  way is not represented by the kept one, so it survives, and the assembly chooses between
+  them. With `room=None` every neighbour is dominated, which is thinning by penalty alone,
+  so the pairwise `min_step` spacing holds only in that case. A kept cell is never
+  suppressed afterwards (`kept`), since suppression is no longer symmetric. The penalties
+  include the objectives', so it keeps the overlaps nearer the optimum.
+- `generate_candidates(min_edge_len, max_span=None)`: `_penalties_and_ranges`, `inf`
+  outside `grid.edge_mask`, rounded to `PENALTY_DECIMALS` (1), then `_thin` with `_room`,
+  then `grid.overlap`, then `Candidates` with the
   penalties as `extra_penalty` and the intersected ranges (the generation's own), then
   `_with_manual` merges in `manual` (manual overlaps win). Records `_generated`.
+  `max_span` left `None` falls back to the widest `max_range` among the level's local
+  conditions — `Fragmentor` passes `max_segment_len`, which is the right span on **both**
+  levels, so a level used on its own can thin differently from one used through a
+  `Fragmentor`.
 - `_with_manual(own)`: a copy of `own` with `manual` merged in (arrays shared until `add`).
 - `_generation_state()`: `min_step` and the `(condition, version)` pairs, used for staleness.
 - `candidates_stale`: true if there are no candidates, or if they were generated and
@@ -481,9 +499,11 @@ anywidget); importing the module without it raises an `ImportError` naming the e
 
 ### `LevelExplorer`
 
-`LevelExplorer(level, lengths, name, show, a, b, row_height)`. `lengths` is the level's
-(min_len, max_len) of segments or fragments: `min_len` for `generate_candidates`, `max_len`
-for the gaps. It displays as its `widget` through `_repr_mimebundle_`.
+`LevelExplorer(level, lengths, name, show, a, b, row_height, max_span)`. `lengths` is the
+level's (min_len, max_len) of segments or fragments: `min_len` for `generate_candidates`,
+`max_len` for the gaps. `max_span` is that call's span (`Fragmentor.explore` passes
+`max_segment_len`), so Regenerate thins exactly as `chop` does. It displays as its `widget`
+through `_repr_mimebundle_`.
 
 - One figure, with a block per ticked condition. Each block has score traces
   (`_score_traces`: `row_minima`, WebGL, cached per condition), light traces (threshold
@@ -542,9 +562,9 @@ Fragmentor
         │                 └─ profiler: AbstractProfiler ── build_profile → OverlapProfile
         │                            └─ LocalHomology        (cached in MapStore, grows by level)
         ├─ manual: Candidates (hand-added, merged into every generation; remove_candidates)
-        └─ candidates: Candidates  ← generate_candidates (_penalties_and_ranges, edge_mask → _thin)
+        └─ candidates: Candidates  ← generate_candidates (_penalties_and_ranges, edge_mask → _thin ← _room)
 
-Fragmentor.explore(fragment) ── LevelExplorer(level, lengths)
+Fragmentor.explore(fragment) ── LevelExplorer(level, lengths, max_span)
         ├─ reads: conditions (row_minima or profile.reach, thresholds, relaxed, area_rows),
         │         candidates,
         │         manual, candidates_stale, get_gapped_regions

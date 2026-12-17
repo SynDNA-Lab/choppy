@@ -403,6 +403,31 @@ def test_relaxed_versions_keep_their_colour_while_they_exist():
 # --------------------------------------------------------------------------- candidates
 
 
+def test_regenerate_thins_against_the_same_span_as_the_fragmentor():
+    """The button must not generate a different set from Fragmentor.generate_candidates.
+
+    Thinning weighs an overlap's local range against the longest piece that range has to
+    hold, a segment on either level, which the level itself does not know: left to stand in
+    for it, it would use its local conditions' horizon instead.
+    """
+    seq = random_seq(1000)
+    rep = seq[600:640]
+    seq = seq[:300] + rep + seq[340:400] + rep + seq[440:]
+    f = Fragmentor(seq, **SEG, **FRAG, min_step=5)
+    # a horizon wider than a segment, so the two spans really do thin differently
+    f.add_condition(Condition(LocalHomology(max_range=400, kmer=8), max_val=0, name="local"),
+                    fragment=True)
+    expected = list(f.generate_candidates(fragment=True))
+    f.fragment_overlaps.candidates = None          # so a failed click cannot pass as a match
+
+    ex = f.explore(fragment=True)
+    ex.regenerate.click()
+    assert f.fragment_overlaps.candidates is not None, ex.status.value
+    assert list(f.fragment_overlaps.candidates) == expected
+    # and the level on its own, standing in its horizon for the span, would differ
+    assert list(f.fragment_overlaps.generate_candidates(f.min_fragment_len)) != expected
+
+
 def test_regenerate_draws_the_lanes_and_the_gaps():
     f = fragmentor()
     ex = f.explore()

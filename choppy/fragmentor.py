@@ -304,15 +304,51 @@ class Overlaps:
                 penalties += condition.feasible()
         return penalties, lo, hi
 
-    def _thin(self, penalties: np.ndarray) -> np.ndarray:
+    def _room(self, lo: np.ndarray, hi: np.ndarray, max_span: int | None
+              ) -> tuple[np.ndarray, np.ndarray] | None:
+        """How much room the range of every overlap leaves a piece on each side, in steps
+        of min_step: back, how far a piece ending on the overlap may start before its end,
+        and forward, how far one starting on it may end past its start.
+
+        Both are capped at max_span, the longest piece a range has to accommodate (a
+        segment, on either level, since that is the span a junction has to be unique
+        within), because room past that is room the assembly cannot use, and counted in
+        whole steps, so a difference under one step does not count as a difference. The
+        cap is what makes an unbounded overlap compare equal to its unbounded neighbours
+        instead of drifting with its own position.
+
+        None when no local condition narrowed anything: there is then nothing to compare,
+        every range being the whole sequence.
+        """
+        local = [c for c in self.conditions if c.is_local]
+        if not local:
+            return None
+        if max_span is None:  # the widest horizon any of them looked over
+            max_span = max(c.scorer.max_range for c in local)
+        step = self.min_step or 1
+        # int32: a count of steps over a span of at most max_span, so always small
+        return (np.minimum(self.grid.ends - lo, max_span).astype(np.int32) // step,
+                np.minimum(hi - self.grid.starts, max_span).astype(np.int32) // step)
+
+    def _thin(self, penalties: np.ndarray, room: tuple[np.ndarray, np.ndarray] | None = None
+              ) -> np.ndarray:
         """Thin the feasible overlaps (finite penalties) to avoid excessive candidates.
 
         Keeps no two overlaps closer than min_step (|delta start| + |delta end|), setting
-        the dropped ones to inf. The overlaps are taken greedily, smallest penalty first
-        (then by start, then end), so a penalised overlap is kept only away from every
-        kept better one. The penalties include the objective ones, so thinning keeps the
-        overlaps closest to the optimum; generate_candidates rounds them first (see
-        PENALTY_DECIMALS). Works in place and returns penalties.
+        the dropped ones to inf -- unless the dropped one would offer the assembly
+        something the kept one does not. The overlaps are taken greedily, smallest penalty
+        first, then most room, then by start and end, and a kept overlap suppresses only
+        the neighbours it dominates: those whose range leaves a piece no more room on
+        either side (see _room). A neighbour that reaches further one way is not
+        represented by the kept one, so it survives; the assembly, which prices room
+        against penalty in segments, is left to choose between them.
+
+        With room None -- no local condition, so every range is the whole sequence --
+        every neighbour is dominated and the thinning is by penalty alone.
+
+        The penalties include the objective ones, so thinning keeps the overlaps closest to
+        the optimum; generate_candidates rounds them first (see PENALTY_DECIMALS). Works in
+        place and returns penalties.
         """
         if self.min_step is None:
             return penalties
@@ -327,16 +363,34 @@ class Overlaps:
                 offsets.append((i, -i + j))
         offsets = np.array(offsets)
 
-        for level in np.unique(penalties[~np.isinf(penalties)]):
-            for i, j in np.argwhere(penalties == level):
-                if np.isinf(penalties[i, j]):  # dropped by a kept overlap of this level
-                    continue
-                rows, cols = i + offsets[:, 0], j + offsets[:, 1]
-                inside = (rows < penalties.shape[0]) & (cols < penalties.shape[1]) & (rows >= 0) & (cols >= 0)
-                penalties[rows[inside], cols[inside]] = np.inf
+        n_rows, n_cols = penalties.shape
+        rows, cols = np.nonzero(~np.isinf(penalties))
+        back, forward = (None, None) if room is None else room
+        # cheapest first, then the most room (so the most permissive is the one kept), then
+        # by start and end. lexsort reads its keys backwards, the last one first.
+        spare = np.zeros(len(rows)) if room is None else -(back[rows, cols] + forward[rows, cols])
+        order = np.lexsort((cols, rows, spare, penalties[rows, cols]))
+        # suppression is no longer symmetric, so a survivor must not drop the overlap that
+        # spared it: a kept overlap is never suppressed afterwards
+        kept = np.zeros(penalties.shape, dtype=bool)
+
+        for k in order:
+            i, j = int(rows[k]), int(cols[k])
+            if np.isinf(penalties[i, j]):  # dropped by an overlap kept before it
+                continue
+            kept[i, j] = True
+            near_rows, near_cols = i + offsets[:, 0], j + offsets[:, 1]
+            inside = ((near_rows >= 0) & (near_rows < n_rows)
+                      & (near_cols >= 0) & (near_cols < n_cols))
+            near_rows, near_cols = near_rows[inside], near_cols[inside]
+            dominated = ~kept[near_rows, near_cols]
+            if room is not None:
+                dominated &= ((back[near_rows, near_cols] <= back[i, j])
+                              & (forward[near_rows, near_cols] <= forward[i, j]))
+            penalties[near_rows[dominated], near_cols[dominated]] = np.inf
         return penalties
 
-    def generate_candidates(self, min_edge_len: int) -> Candidates:
+    def generate_candidates(self, min_edge_len: int, max_span: int | None = None) -> Candidates:
         """Potential overlaps, sorted by start then end, between the two edge sentinels:
         the feasible ones, with the extra penalty of the relaxed constraints they pass and
         of the objectives (see feasible_penalties), and every overlap added by hand, with
@@ -345,10 +399,15 @@ class Overlaps:
         The generated penalties are rounded to PENALTY_DECIMALS before thinning, and the
         candidates carry them rounded. Each candidate also carries the range the local
         conditions leave it, the whole sequence when there are none (see Candidates and
-        LocalCondition)."""
+        LocalCondition).
+
+        max_span is the longest piece those ranges have to hold, which thinning needs to
+        tell an overlap with room to spare from one without (see _room); left None, the
+        widest horizon the level's local conditions looked over stands in for it."""
         penalties, lo, hi = self._penalties_and_ranges(min_edge_len)
         penalties[~self.grid.edge_mask(min_edge_len)] = np.inf
-        penalties = self._thin(np.round(penalties, PENALTY_DECIMALS))
+        penalties = self._thin(np.round(penalties, PENALTY_DECIMALS),
+                               self._room(lo, hi, max_span))
 
         rows, cols = np.nonzero(~np.isinf(penalties))
         starts, ends = self.grid.overlap(rows, cols)
@@ -713,8 +772,14 @@ class Fragmentor:
         return self.min_segment_len, self.max_segment_len
 
     def generate_candidates(self, fragment: bool = False) -> Candidates:
-        """Generate the level's candidates afresh, whether or not they are stale."""
-        return self._level(fragment).generate_candidates(self._lengths(fragment)[0])
+        """Generate the level's candidates afresh, whether or not they are stale.
+
+        Both levels are thinned against max_segment_len: a local rule asks whether a
+        junction is unique in the piece it will be assembled in, and that piece is a
+        segment on either level, so that is the span its range has to leave room in.
+        """
+        return self._level(fragment).generate_candidates(self._lengths(fragment)[0],
+                                                          self.max_segment_len)
 
     def _current_candidates(self, fragment: bool) -> Candidates:
         """The level's candidates, regenerated first if they are stale."""
@@ -803,7 +868,8 @@ class Fragmentor:
         level = self._level(fragment)  # raises if there is no fragment level, extra or not
         from choppy.explorer import LevelExplorer
         return LevelExplorer(level, self._lengths(fragment), name="fragment" if fragment else "segment",
-                             show=show, a=a, b=b, row_height=row_height)
+                             show=show, a=a, b=b, row_height=row_height,
+                             max_span=self.max_segment_len)
 
     def chop(self) -> Assembly:
         """Cut the sequence into segments at candidate overlaps, at the lowest cost.
