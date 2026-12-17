@@ -1657,6 +1657,51 @@ def test_a_relaxed_local_condition_admits_with_its_own_penalty_and_range():
     np.testing.assert_array_equal(hi[admitted, 0], np.minimum(starts + 20, n)[admitted])
 
 
+def test_a_map_condition_reads_the_grid_one_way():
+    """Its versions differ only in whether they admit an overlap, never in what admitting
+    it gives the assembly, so the cheapest that admits it is better in every respect."""
+    c = Condition(ConstScorer(fill=0.5), max_val=0.0)
+    c.bind(c.scorer.build_map(random_seq(60), OverlapGrid(60, 4, 6)))
+    c.add_relaxed(max_val=0.5, extra_penalty=1.0)
+    readings, = c.applied()
+    np.testing.assert_array_equal(readings.penalty, c.feasible())
+    np.testing.assert_array_equal(readings.admitted, np.isfinite(c.feasible()))
+    assert readings.reach is None and readings.profile is None
+
+
+def test_a_relaxed_local_version_is_read_beside_the_main_one_where_it_widens_the_range():
+    n, grid = 60, OverlapGrid(60, 4, 4)
+    tight = ([max(x - 10, 0) for x in range(n)], [min(x + 10, n) for x in range(n)])
+    loose = ([max(x - 20, 0) for x in range(n)], [min(x + 20, n) for x in range(n)])
+    c = local("A" * n, grid, ConstProfiler(max_range=n, rows={1: tight, 2: loose}), max_val=0)
+    c.add_relaxed(max_val=1, extra_penalty=0.5)
+
+    main, relaxed = (r for r in c.applied(9) if r.reach is not None)
+    assert (main.penalty, relaxed.penalty) == (0.0, 0.5)
+    # both admit the same overlaps here, and the dearer one is kept only because its range
+    # is wider: nothing else about it is better, and the main one is free
+    assert np.array_equal(main.admitted, relaxed.admitted)
+    _, main_lo, main_hi = main.as_grids(grid)
+    _, relaxed_lo, relaxed_hi = relaxed.as_grids(grid)
+    held = main.admitted
+    assert np.all(relaxed_lo[held] <= main_lo[held]) and np.all(relaxed_hi[held] >= main_hi[held])
+    assert np.any(relaxed_hi[held] > main_hi[held])
+
+    # and the collapsed answer is still the cheaper, tighter one
+    penalties, lo, hi = c.applied_ranges(9)
+    np.testing.assert_array_equal(penalties[held], 0.0)
+    np.testing.assert_array_equal(hi[held], main_hi[held])
+
+
+def test_a_relaxed_local_version_is_dropped_where_it_buys_nothing():
+    n, grid = 60, OverlapGrid(60, 4, 4)
+    same = ([max(x - 10, 0) for x in range(n)], [min(x + 10, n) for x in range(n)])
+    c = local("A" * n, grid, ConstProfiler(max_range=n, rows={1: same, 2: same}), max_val=0)
+    c.add_relaxed(max_val=1, extra_penalty=0.5)
+    # the looser ceiling finds the same boundaries, so it is dearer for nothing
+    assert [r.penalty for r in c.applied(9) if r.reach is not None] == [0.0]
+
+
 def test_a_relaxed_local_condition_takes_a_higher_ceiling_only():
     c = local("A" * 60, OverlapGrid(60, 4, 4),
               ConstProfiler(max_range=60, rows={1: ([0] * 60, [60] * 60)}), max_val=1)

@@ -1,9 +1,10 @@
 from dataclasses import dataclass, field, InitVar
 import copy
+import itertools
 from typing import NamedTuple
 import warnings
 import numpy as np
-from choppy.constraints import Condition, MapStore, OverlapGrid, check_seq
+from choppy.constraints import Condition, MapStore, OverlapGrid, _cheapest, check_seq
 
 # what one segment (an edge of the path) costs in chop: the unit every penalty is counted in
 EDGE_PRICE = 1.0
@@ -30,12 +31,16 @@ class GapError(NoAssemblyError):
 
 
 class Candidates:
-    """Candidate overlaps as parallel arrays, one entry per (start, end).
+    """Candidate overlaps as parallel arrays, one entry per reading of an overlap.
 
-    Always sorted by start, then end, with no two entries sharing (start, end). The arrays
-    are read-only so the order and the alignment of the fields cannot be broken from
-    outside; every change goes through add, which re-sorts all fields together, or remove,
-    which drops entries from all of them at once.
+    Always sorted by start, then end. One (start, end) may appear more than once, once per
+    reading the conditions left it with (see Overlaps._readings): a relaxed local version
+    that buys a wider range for a penalty is a different offer to the assembly from the
+    main one, not a better or a worse one, so both are kept and chop picks. No two entries
+    are the same reading, though -- same (start, end) and same range. The arrays are
+    read-only so the order and the alignment of the fields cannot be broken from outside;
+    every change goes through add, which re-sorts all fields together, or remove, which
+    drops entries from all of them at once.
 
     range_start and range_end are the stretch of the sequence the candidate stays usable
     in, as the local conditions left it (see LocalCondition): a fragment or segment using
@@ -100,9 +105,13 @@ class Candidates:
 
         starts and ends are ints or array-likes of equal length; extra_penalty,
         range_start and range_end are a scalar for all of them or one value each, and the
-        ranges default to the whole sequence. A candidate whose (start, end) is already
-        present is ignored if skip_duplicates, otherwise its penalty and range replace the
-        stored ones. Repeats within the added batch follow the same rule in the order given.
+        ranges default to the whole sequence.
+
+        With skip_duplicates, a candidate already present as the same reading -- same
+        (start, end) and same range -- is ignored, so a second reading of an overlap is
+        kept beside the first. Without it, the candidate replaces **every** reading at its
+        (start, end), which is how a hand-added overlap overrides the generated ones.
+        Repeats within the added batch follow the same rule in the order given.
         """
         new_starts, new_ends = self._pairs(starts, ends)
         new_penalty = self._column(extra_penalty, "extra_penalty", new_starts.shape, np.float64)
@@ -117,18 +126,25 @@ class Candidates:
         range_lo = np.concatenate((self.range_start, new_lo))
         range_hi = np.concatenate((self.range_end, new_hi))
 
-        # lexsort is stable: among equal (start, end), stored entries come first, then the
-        # new ones in the order given, so "first of a run" is the oldest, "last" the newest
-        order = np.lexsort((ends, starts))
+        # lexsort is stable, so among entries it cannot tell apart the stored ones come
+        # first and then the new ones in the order given: the first of such a run is the
+        # oldest and the last the newest. Which entries those are is what the two rules
+        # differ in, so each sorts by the key it dedups on, both by (start, end) first.
+        if skip_duplicates:
+            order = np.lexsort((range_hi, range_lo, ends, starts))
+        else:
+            order = np.lexsort((ends, starts))
         starts, ends, penalty = starts[order], ends[order], penalty[order]
         range_lo, range_hi = range_lo[order], range_hi[order]
 
-        repeat = (starts[1:] == starts[:-1]) & (ends[1:] == ends[:-1])
+        same_overlap = (starts[1:] == starts[:-1]) & (ends[1:] == ends[:-1])
         keep = np.ones(len(starts), dtype=bool)
         if skip_duplicates:
-            keep[1:] = ~repeat   # first of each run of equal (start, end)
+            # first of each run of identical readings; a different range is a different one
+            keep[1:] = ~(same_overlap & (range_lo[1:] == range_lo[:-1])
+                         & (range_hi[1:] == range_hi[:-1]))
         else:
-            keep[:-1] = ~repeat  # last of each run
+            keep[:-1] = ~same_overlap  # only the last reading of each overlap, so the newest
 
         self.starts = self._freeze(starts[keep])
         self.ends = self._freeze(ends[keep])
@@ -283,26 +299,48 @@ class Overlaps:
         """
         return self._penalties_and_ranges(min_edge_len)[0]
 
-    def _penalties_and_ranges(self, min_edge_len: int | None = None
-                              ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The penalties of feasible_penalties, plus the range every overlap is left with.
+    def _readings(self, min_edge_len: int | None = None):
+        """Every reading of the grid the conditions together allow, as (penalties, lo, hi).
 
-        The range is the intersection of the ranges of the local constraints: the stretch
-        in which all of them keep the overlap usable. With no local constraint it is the
-        whole sequence, which constrains nothing.
+        A condition answers with one reading or several (Condition.applied): several only
+        where a relaxed local version buys a wider range for its price, which nothing but
+        the assembly can weigh. A reading of the level is one reading from each condition,
+        its penalties summed and its ranges intersected -- the stretch in which all of them
+        keep the overlap usable, the whole sequence where none of them bounds it.
+
+        Yields them one at a time, so only one is ever built, and always at least one. The
+        conditions that read the grid one way and bound nothing -- every map condition --
+        are summed once, up front.
         """
-        penalties = np.zeros(self.shape, dtype=float)
-        lo = np.zeros(self.shape, dtype=np.int64)
-        hi = np.full(self.shape, self.grid.seq_len, dtype=np.int64)
+        single = np.zeros(self.shape, dtype=float)
+        several = []
         for condition in self.conditions:  # every one is a constraint, an objective or both
-            if condition.is_local:
-                own, own_lo, own_hi = condition.applied_ranges(min_edge_len)
+            readings = condition.applied(min_edge_len)
+            if len(readings) == 1 and readings[0].reach is None:
+                single += readings[0].as_grids(self.grid)[0]
+            else:
+                several.append(readings)
+
+        for combination in itertools.product(*several):
+            penalties = single.copy()
+            lo = np.zeros(self.shape, dtype=np.int64)
+            hi = np.full(self.shape, self.grid.seq_len, dtype=np.int64)
+            for reading in combination:
+                own, own_lo, own_hi = reading.as_grids(self.grid)
                 penalties += own
                 np.maximum(lo, own_lo, out=lo)
                 np.minimum(hi, own_hi, out=hi)
-            else:
-                penalties += condition.feasible()
-        return penalties, lo, hi
+            yield penalties, lo, hi
+
+    def _penalties_and_ranges(self, min_edge_len: int | None = None
+                              ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The cheapest reading of every overlap: the penalties of feasible_penalties,
+        plus the range that reading leaves it (see _readings).
+
+        Where a dearer reading would leave a wider range, this is not the whole answer --
+        generate_candidates keeps both and lets the assembly choose.
+        """
+        return _cheapest(self._readings(min_edge_len), self.grid)
 
     def _room(self, lo: np.ndarray, hi: np.ndarray, max_span: int | None
               ) -> tuple[np.ndarray, np.ndarray] | None:
@@ -401,18 +439,27 @@ class Overlaps:
         conditions leave it, the whole sequence when there are none (see Candidates and
         LocalCondition).
 
+        Every reading of the grid is generated and thinned on its own (see _readings), so
+        an overlap a dearer reading leaves more room appears once per reading that is
+        worth having. Thinning within a reading rather than across all of them keeps a
+        little more than it has to -- an overlap a neighbour in another reading already
+        stands for -- which the assembly can live with, the other way round being the one
+        it cannot.
+
         max_span is the longest piece those ranges have to hold, which thinning needs to
         tell an overlap with room to spare from one without (see _room); left None, the
         widest horizon the level's local conditions looked over stands in for it."""
-        penalties, lo, hi = self._penalties_and_ranges(min_edge_len)
-        penalties[~self.grid.edge_mask(min_edge_len)] = np.inf
-        penalties = self._thin(np.round(penalties, PENALTY_DECIMALS),
-                               self._room(lo, hi, max_span))
+        usable = self.grid.edge_mask(min_edge_len)
+        found = []
+        for penalties, lo, hi in self._readings(min_edge_len):
+            penalties = np.round(penalties, PENALTY_DECIMALS)
+            penalties[~usable] = np.inf
+            self._thin(penalties, self._room(lo, hi, max_span))
+            rows, cols = np.nonzero(~np.isinf(penalties))
+            starts, ends = self.grid.overlap(rows, cols)
+            found.append((starts, ends, penalties[rows, cols], lo[rows, cols], hi[rows, cols]))
 
-        rows, cols = np.nonzero(~np.isinf(penalties))
-        starts, ends = self.grid.overlap(rows, cols)
-        own = Candidates(len(self.seq), starts, ends, penalties[rows, cols],
-                         lo[rows, cols], hi[rows, cols])
+        own = Candidates(len(self.seq), *(np.concatenate(field) for field in zip(*found)))
         candidates = self._with_manual(own)
 
         self.candidates = candidates
@@ -421,13 +468,20 @@ class Overlaps:
 
     def _with_manual(self, own: Candidates) -> Candidates:
         """own with the overlaps added by hand merged in, as a separate Candidates; they
-        replace any of own at the same start and end. own is left as it is."""
+        replace any reading of own at the same start and end. own is left as it is."""
         merged = copy.copy(own)  # the arrays are read-only and add replaces them, so sharing is safe
         m = self.manual
         if m.n_overlaps:
             merged.add(m.starts[1:-1], m.ends[1:-1], m.extra_penalty[1:-1],
                        m.range_start[1:-1], m.range_end[1:-1], skip_duplicates=False)
         return merged
+
+    @property
+    def n_positions(self) -> int:
+        """How many distinct (start, end) the candidates hold, without the sentinels: fewer
+        than n_overlaps where an overlap is there under more than one reading."""
+        c = self._require_candidates()
+        return len(np.unique(c._keys(c.starts[1:-1], c.ends[1:-1])))
 
     def _generation_state(self) -> tuple:
         """What the candidates depend on: min_step, and each condition with the version of

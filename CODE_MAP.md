@@ -127,6 +127,23 @@ One profiler's ranges over a grid: the local counterpart of `OverlapMap`. Fields
 - `view(grid)`: the same `rows` object on a sub-grid, so a level built through either
   profile is in hand for both; `reaches` belongs to the grid and is not shared.
 
+### `Applied` (NamedTuple) and `_cheapest`
+
+`Applied(penalty, admitted, profile=None, reach=None)` — **one reading of the grid by a
+condition**: where it admits an overlap (`admitted`, a mask), at what price (`penalty`, per
+cell or one value for all of them), with what range (`reach`, the `(back, forward)` of
+`OverlapProfile.cell_reach`, shared with the `profile` that built it, or `None` where the
+reading claims no bound).
+
+- `as_grids(grid)`: the reading as `(penalties, lo, hi)` — `inf` where it admits nothing,
+  and the range in absolute positions (`profile.to_range`), the whole sequence where it
+  claims no bound **and outside its own mask**, since a reading says nothing there.
+
+`_cheapest(readings, grid)`: collapses `(penalties, lo, hi)` triples to the smallest
+penalty per cell with *that* reading's range, ties to the earlier one. Used both for one
+condition's readings (`LocalCondition.applied_ranges`) and for a whole level's
+(`Overlaps._penalties_and_ranges`). All-`inf` when no reading admits anything.
+
 ### `Condition` (dataclass, `eq=False`)
 
 A scorer plus thresholds. Fields: `scorer` (a scorer **or** a profiler), `min_val`,
@@ -165,6 +182,12 @@ dataclass) charges `weight * |score - opt_val|`; penalties are counted in segmen
 - `is_objective`: `opt_val` is set.
 - `bind(overlap_map)`: attaches the map, or the profile, once. Called by
   `Overlaps.add_condition`.
+- `applied(min_edge_len=None)`: how the condition reads the grid, as a list of `Applied`.
+  **One** reading here: a map condition's versions differ only in *whether* they admit an
+  overlap, never in what admitting it gives the assembly, so the cheapest that admits it is
+  better in every respect and `feasible` has already picked it. A local condition
+  overrides this (one reading per version). Every consumer takes the list and never asks
+  which kind it came from.
 - `feasible(min_edge_len=None)`: penalty per overlap, the constraint part plus the
   objective part. `min_edge_len` is ignored here — it is in the signature so `feasible`
   can be called the same way on any condition, local or not.
@@ -213,12 +236,23 @@ already means "looser".
 - `_fits(back, forward, min_edge_len)` *(static)*: the cells whose reach leaves room for a
   segment or fragment of `min_edge_len` on **either** side — the fragment ending on the
   overlap and the one starting on it both have to fit.
-- `applied_ranges(min_edge_len)`: `(penalties, lo, hi)`. The penalties are as
-  `Condition.feasible` gives them; the range is the one of the version that *admitted* the
-  overlap, since an overlap admitted only by a relaxed ceiling is usable over that wider
-  range. An overlap outside the area, **or forbidden**, claims no range and reports the
-  whole sequence. The versions are compared in `cell_reach`'s form — a capped reach is the
-  "claims nothing" default — and only the answer is turned back into positions, once.
+- `applied(min_edge_len)`: **one reading per version** — the main ceiling first, then the
+  relaxed ones cheapest first, then one for the cells outside the area, where the condition
+  says nothing and so admits everything free and unbounded. Unlike a map condition's
+  versions, these are not comparable: a looser ceiling answers at a deeper level, which
+  buys a **wider range** for its price, and only the assembly can weigh room against
+  penalty (it prices room in segments; a condition has no way to). Compared in `cell_reach`'s
+  form, which every version shares. Raises when `min_edge_len > max_range`: the profiler
+  cannot see far enough to admit any overlap at all.
+  - `_undominated(readings)` *(static)*: drops from each reading the cells an earlier one
+    dominates — no dearer (they come cheapest first) and leaving a piece at least as much
+    room **both** ways. So a relaxed version survives exactly where it buys something.
+- `applied_ranges(min_edge_len)`: `(penalties, lo, hi)` — the `_cheapest` of those readings.
+  The penalties are as `Condition.feasible` gives them; the range is the one of the version
+  that *admitted* the overlap, since an overlap admitted only by a relaxed ceiling is usable
+  over that wider range. An overlap outside the area, **or forbidden**, claims no range and
+  reports the whole sequence. Where a dearer version would leave a wider range this is not
+  the whole answer — `applied` has both, and `generate_candidates` keeps both.
   Raises when `min_edge_len > max_range`: the profiler cannot see far enough to admit any
   overlap at all.
 - `feasible(min_edge_len)`: the penalties of `applied_ranges`; `min_edge_len` is required.
@@ -330,6 +364,11 @@ Sorted parallel arrays of candidate overlaps: `starts`, `ends`, `extra_penalty`,
 `range_start` / `range_end`, all read-only. They always include the sentinels `(0, 0)` and
 `(seq_len, seq_len)`.
 
+One entry is one **reading** of an overlap, not one overlap: the same `(start, end)` may
+appear several times, once per price a relaxed local condition can admit it at, each with
+the range that price buys. No two entries are the same reading, though — `add` drops exact
+repeats.
+
 `range_start` / `range_end` are the stretch the candidate stays usable in, as the local
 conditions left it: a fragment or segment using the overlap has to lie inside
 `[range_start, range_end)`. The default, and what a hand-added overlap gets, is the whole
@@ -346,13 +385,20 @@ test, since one bound side and one free side can still span almost the whole seq
   overlaps only, so never a sentinel). `_keys(starts, ends)`: one int per pair.
   `_column(value, name, shape, dtype)`: one value per candidate, from a scalar or one each.
 - `add(starts, ends, extra_penalty, range_start, range_end, skip_duplicates)`: validates,
-  concatenates, lexsorts **every field together**, and removes duplicate `(start, end)`
-  pairs. It keeps the oldest one, or the newest when `skip_duplicates=False`.
+  concatenates and lexsorts **every field together**, then drops repeats. The two modes
+  differ in what counts as one:
+  - `skip_duplicates=True` (the default, used when merging generations): a whole repeated
+    *reading* — same overlap **and** same range. Sorting on `(range_hi, range_lo, end,
+    start)` puts those next to each other, which adjacency alone would not, now that one
+    overlap may hold several readings. The oldest survives.
+  - `skip_duplicates=False` (`_with_manual`, where a manual overlap must win): the whole
+    `(start, end)` group collapses to its newest entry.
 - `remove(starts, ends, missing_ok)`: drops those pairs from every field; an absent one
   raises `KeyError` (nothing removed) unless `missing_ok`.
 - `__len__`: count including the sentinels.
-- `n_overlaps`: count of real overlaps (without the sentinels).
-- `__iter__`: `(start, end)` pairs as plain ints.
+- `n_overlaps`: count of real entries (without the sentinels) — readings, so more than the
+  number of distinct positions where one overlap has several.
+- `__iter__`: `(start, end)` pairs as plain ints, repeats included.
 - `__repr__`.
 
 ### `Overlaps` (dataclass)
@@ -378,9 +424,16 @@ they were built from, and the generation's `own` candidates before the manual me
 - `feasible_penalties(min_edge_len=None)`: sum of `feasible()` over all conditions,
   constraints and objectives (`inf` = forbidden). `min_edge_len` is needed only by a local constraint, which raises
   without it.
-- `_penalties_and_ranges(min_edge_len)`: those penalties plus the range every overlap is
-  left with — the **intersection** of the local constraints' ranges (`lo = max`,
-  `hi = min`), the whole sequence when there are none.
+- `_readings(min_edge_len)`: a generator of `(penalties, lo, hi)` grids, one per
+  **combination** of the conditions' readings (`itertools.product` over
+  `Condition.applied`). Within a combination the penalties are summed and the ranges
+  **intersected** (`lo = max`, `hi = min`), as `Applied.as_grids` gives them. A condition
+  that reads one way and bounds nothing — every map condition, and a local one whose
+  relaxed versions buy nothing anywhere — is summed into the base penalty up front instead
+  of multiplying the product, so the usual case is one reading and the loop runs once.
+- `_penalties_and_ranges(min_edge_len)`: the `_cheapest` of those readings — the penalties
+  of `feasible_penalties` plus, where several prices admit, the range of the cheapest.
+  What `feasible_penalties` reads; `generate_candidates` keeps every reading instead.
 - `_room(lo, hi, max_span)`: `(back, forward)` per cell — how far a piece ending on the
   overlap may start before its end and one starting on it may end past its start, **capped
   at `max_span`** (the longest piece a range has to hold: a segment, on either level) and
@@ -397,16 +450,25 @@ they were built from, and the generation's `own` candidates before the manual me
   so the pairwise `min_step` spacing holds only in that case. A kept cell is never
   suppressed afterwards (`kept`), since suppression is no longer symmetric. The penalties
   include the objectives', so it keeps the overlaps nearer the optimum.
-- `generate_candidates(min_edge_len, max_span=None)`: `_penalties_and_ranges`, `inf`
-  outside `grid.edge_mask`, rounded to `PENALTY_DECIMALS` (1), then `_thin` with `_room`,
-  then `grid.overlap`, then `Candidates` with the
-  penalties as `extra_penalty` and the intersected ranges (the generation's own), then
-  `_with_manual` merges in `manual` (manual overlaps win). Records `_generated`.
+- `generate_candidates(min_edge_len, max_span=None)`: for **each** reading of `_readings` —
+  `inf` outside `grid.edge_mask`, rounded to `PENALTY_DECIMALS` (1), then `_thin` with that
+  reading's `_room`, then `grid.overlap` — and the surviving cells of all of them
+  concatenated into one `Candidates`, with the penalties as `extra_penalty` and the
+  intersected ranges (the generation's own); then `_with_manual` merges in `manual` (manual
+  overlaps win). Records `_generated`.
+  Each reading is thinned **on its own**, not against the others: a cell dominated in the
+  relaxed reading can still be kept in the main one, so a position may survive under one
+  price and not another, and nearby positions may survive under different prices. That
+  keeps a little more than a joint pass would, which the assembly tolerates; dropping an
+  overlap that was the only cheap way through, it would not.
   `max_span` left `None` falls back to the widest `max_range` among the level's local
   conditions — `Fragmentor` passes `max_segment_len`, which is the right span on **both**
   levels, so a level used on its own can thin differently from one used through a
   `Fragmentor`.
 - `_with_manual(own)`: a copy of `own` with `manual` merged in (arrays shared until `add`).
+  A manual overlap replaces **every** reading of the same `(start, end)`.
+- `n_positions`: how many distinct `(start, end)` the candidates hold, sentinels aside —
+  below `candidates.n_overlaps` by the number of extra readings.
 - `_generation_state()`: `min_step` and the `(condition, version)` pairs, used for staleness.
 - `candidates_stale`: true if there are no candidates, or if they were generated and
   the conditions or `min_step` have changed since. Candidates assigned directly are never
@@ -562,7 +624,7 @@ Fragmentor
         │                 └─ profiler: AbstractProfiler ── build_profile → OverlapProfile
         │                            └─ LocalHomology        (cached in MapStore, grows by level)
         ├─ manual: Candidates (hand-added, merged into every generation; remove_candidates)
-        └─ candidates: Candidates  ← generate_candidates (_penalties_and_ranges, edge_mask → _thin ← _room)
+        └─ candidates: Candidates  ← generate_candidates (per reading of _readings: edge_mask → _thin ← _room)
 
 Fragmentor.explore(fragment) ── LevelExplorer(level, lengths, max_span)
         ├─ reads: conditions (row_minima or profile.reach, thresholds, relaxed, area_rows),
@@ -589,6 +651,12 @@ Fragmentor.explore(fragment) ── LevelExplorer(level, lengths, max_span)
   side, so `feasible` needs that length, which `generate_candidates` already has;
   `feasible_penalties` passes it down and intersects the ranges, and each candidate carries
   the result in `range_start` / `range_end`. Nothing consumes the range yet.
+- **Readings:** a relaxed local version is not simply dearer — it answers at a deeper level,
+  so it buys a wider range. Neither version wins on its own terms, so `Condition.applied`
+  hands both up as separate *readings*, `Overlaps._readings` crosses the conditions', and
+  `generate_candidates` keeps each surviving reading as its own candidate entry: one
+  `(start, end)`, two prices, two ranges, and the assembly picks. A map condition's versions
+  are comparable (same range, one price each), so it reads one way.
 - **Staleness:** `Condition.update` and threshold assignments bump `version`.
   `Overlaps._generation_state` (`min_step` plus the condition versions) is compared with the
   state saved at generation, and `Fragmentor._current_candidates` regenerates when they

@@ -557,6 +557,58 @@ class OverlapProfile:
         self.grid.slices(grid)  # raises unless grid fits this one
         return OverlapProfile(self.profiler, grid, self.state, self.rows)
 
+class Applied(NamedTuple):
+    """One reading of the grid by a condition: where it admits an overlap, at what price,
+    with what range (see Condition.applied).
+
+    penalty is one value per cell, or one value for every cell admitted. admitted is the
+    mask of the cells this reading allows at all; the penalty elsewhere is inf. reach is
+    the (back, forward) the range leaves them, as the profile that built it keeps them and
+    shared with it, with profile to turn that back into positions -- or None where the
+    reading claims no bound, which is every map condition and a local one outside its area.
+    """
+    penalty: "float | np.ndarray"
+    admitted: np.ndarray
+    profile: "OverlapProfile | None" = None
+    reach: "tuple[np.ndarray, np.ndarray] | None" = None
+
+    def as_grids(self, grid: OverlapGrid) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """This reading as three grids, (penalties, lo, hi): the penalty with inf wherever
+        it admits nothing, and the range in absolute positions, the whole sequence where
+        it claims no bound."""
+        penalties = np.where(self.admitted, self.penalty, np.inf)
+        if self.reach is None:
+            return (penalties, np.zeros(grid.shape, dtype=np.int64),
+                    np.full(grid.shape, grid.seq_len, dtype=np.int64))
+        lo, hi = self.profile.to_range(*self.reach)
+        # outside its own mask a reading says nothing, so it bounds nothing there either
+        return (penalties, np.where(self.admitted, lo, 0),
+                np.where(self.admitted, hi, grid.seq_len))
+
+
+def _cheapest(readings, grid: OverlapGrid) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The cheapest reading of every cell, as (penalties, lo, hi): the smallest penalty
+    any of them gives it, with the range of the reading that gave it. Takes the readings as
+    (penalties, lo, hi) triples, so a single condition's and a whole level's go through the
+    same collapse.
+
+    Ties go to the earlier reading, so a condition that puts its main version first keeps
+    that one's answer wherever a relaxed version is no dearer.
+    """
+    best = None
+    for penalties, lo, hi in readings:
+        if best is None:
+            best = (penalties, lo, hi)
+            continue
+        better = penalties < best[0]
+        for kept, found in zip(best, (penalties, lo, hi)):
+            kept[better] = found[better]
+    if best is None:  # no reading admits anything anywhere
+        return (np.full(grid.shape, np.inf), np.zeros(grid.shape, dtype=np.int64),
+                np.full(grid.shape, grid.seq_len, dtype=np.int64))
+    return best
+
+
 class Relaxed(NamedTuple):
     """One relaxed version of a condition (see Condition.add_relaxed). A bound left None
     follows the main one; id is what Condition.remove_relaxed takes."""
@@ -893,6 +945,22 @@ class Condition:
             penalties += self._objective_penalties(values, outside)
         return penalties
 
+    def applied(self, min_edge_len: int | None = None) -> list[Applied]:
+        """How this condition reads the grid, as one Applied reading or several.
+
+        A map condition reads it one way. Its relaxed versions differ only in whether they
+        admit an overlap, never in what admitting it gives the assembly, so the cheapest
+        version that admits one is better than every other in every respect and feasible
+        has already picked it -- there is nothing left to weigh.
+
+        That is not so for a local condition, which answers with a range: a looser ceiling
+        buys a wider one at a price, and only the assembly can say whether the price is
+        worth paying, so it reads the grid once per version (see LocalCondition.applied).
+        Every consumer takes the list and does not ask which kind it came from.
+        """
+        penalties = self.feasible(min_edge_len)
+        return [Applied(penalties, ~np.isinf(penalties))]
+
     def _constraint_penalties(self, values: np.ndarray, outside: np.ndarray) -> np.ndarray:
         """The constraint part of feasible."""
         penalties = np.full(values.shape, np.inf)
@@ -1215,9 +1283,28 @@ class LocalCondition(Condition):
         have. An overlap outside the area, or forbidden, keeps the whole sequence, since
         this condition says nothing about it.
 
+        This is the cheapest of the readings applied gives, which is all an overlap gets
+        where a looser version only costs more. Where one buys a wider range as well, the
+        two are not comparable and applied keeps both.
+        """
+        readings = self.applied(min_edge_len)
+        return _cheapest((r.as_grids(self.grid) for r in readings), self.grid)
+
+    def applied(self, min_edge_len: int | None = None) -> list[Applied]:
+        """How this condition reads the grid, one reading per version (see
+        Condition.applied for why a local condition has more than one).
+
+        The main ceiling comes first, then the relaxed ones cheapest first, and then the
+        cells outside the area, where the condition says nothing and so admits everything
+        at no price and with no bound. A reading is dropped from a cell another reading
+        dominates there: one no dearer whose range leaves a piece at least as much room
+        either way, since then it is better in every respect the assembly can see. So a
+        relaxed version survives exactly where it buys something -- a wider range -- for
+        its price, and the assembly weighs the two (nothing else can: it prices room in
+        segments, and this condition has no way to).
+
         The versions are compared in reach rather than in positions (see
-        OverlapProfile.cell_reach), which is the form the profile keeps, so only the
-        answer is turned back into positions.
+        OverlapProfile.cell_reach), the form the profile keeps and they all share.
         """
         if self.map is None:
             raise ValueError("Condition must be bound to a profile before applied_ranges")
@@ -1235,27 +1322,41 @@ class LocalCondition(Condition):
                 f"admit any overlap at all. Raise its max_range to at least {min_edge_len}."
             )
         grid = self.grid
-        penalties = np.full(grid.shape, np.inf)
-        # a capped reach claims nothing, which is what an overlap no version admits keeps
-        back = np.full(grid.shape, cap, dtype=_reach_dtype(cap))
-        forward = np.full(grid.shape, cap, dtype=_reach_dtype(cap))
+        # the main ceiling first, then the relaxed ones cheapest first: _set_relaxed keeps
+        # them dearest first, and ties are then left with the version written first here
+        versions = [(0.0, self.upper, self.start, self.end)]
+        versions += [(r.extra_penalty, self.upper if r.max_val is None else r.max_val,
+                      r.start, r.end) for r in reversed(self.relaxed)]
 
-        # sorted largest penalty first, so where several pass the smallest is written last
-        for _, _r_min, r_max, r_penalty, r_start, r_end in self.relaxed:
-            # a relaxed ceiling left None follows the main one, as it is now
-            r_back, r_fwd = self.map.cell_reach(self.upper if r_max is None else r_max)
-            passes = self._fits(r_back, r_fwd, min_edge_len) \
-                & grid.edge_mask(grid.min_len, r_start, r_end)
-            penalties[passes] = r_penalty
-            back[passes], forward[passes] = r_back[passes], r_fwd[passes]
+        readings = []
+        for penalty, ceiling, start, end in versions:
+            reach = self.map.cell_reach(ceiling)
+            admitted = self._fits(*reach, min_edge_len) & grid.edge_mask(grid.min_len, start, end)
+            if admitted.any():
+                readings.append(Applied(penalty, admitted, self.map, reach))
+        readings = self._undominated(readings)
 
-        main_back, main_fwd = self.map.cell_reach(self.upper)
-        passes = self._fits(main_back, main_fwd, min_edge_len)
         outside = ~grid.edge_mask(grid.min_len, self.start, self.end)
-        penalties[passes | outside] = 0.0
-        back[passes], forward[passes] = main_back[passes], main_fwd[passes]
-        back[outside], forward[outside] = cap, cap
-        return penalties, *self.map.to_range(back, forward)
+        if outside.any():  # the area's own edges, and the sequence's
+            readings.append(Applied(0.0, outside))
+        return readings
+
+    @staticmethod
+    def _undominated(readings: list[Applied]) -> list[Applied]:
+        """The readings with every cell dropped that an earlier one dominates: one no
+        dearer (they come cheapest first) whose range leaves a piece at least as much room
+        on both sides. Readings left admitting nothing are dropped altogether."""
+        kept = []
+        for i, reading in enumerate(readings):
+            admitted = reading.admitted
+            back, forward = reading.reach
+            for earlier in readings[:i]:
+                e_back, e_forward = earlier.reach
+                admitted = admitted & ~(earlier.admitted
+                                        & (e_back >= back) & (e_forward >= forward))
+            if admitted.any():
+                kept.append(reading._replace(admitted=admitted))
+        return kept
 
     def feasible(self, min_edge_len: int | None = None) -> np.ndarray:
         """Penalty of each overlap under this condition (see applied_ranges).

@@ -1263,6 +1263,25 @@ def test_candidates_keep_the_whole_sequence_as_their_range_by_default():
     np.testing.assert_array_equal(c.range_end, [100, 100, 100, 100])
 
 
+def test_candidates_keep_one_overlap_under_several_readings():
+    c = Candidates(100, [20], [28], 0.0, 5, 40)
+    c.add([20], [28], 0.5, 0, 100)                   # dearer, wider: a second offer
+    assert list(c) == [(0, 0), (20, 28), (20, 28), (100, 100)]
+    np.testing.assert_array_equal(c.extra_penalty, [0.0, 0.5, 0.0, 0.0])
+    np.testing.assert_array_equal(c.range_start, [0, 0, 5, 0])   # readings sorted by range
+    c.add([20], [28], 9.0, 5, 40)                    # the same reading again: ignored
+    assert len(c) == 4 and 9.0 not in c.extra_penalty.tolist()
+
+
+def test_a_hand_added_overlap_replaces_every_reading_of_it():
+    ov = Overlaps("ACGT" * 50, 8, 10)
+    ov.candidates = Candidates(200, [20, 20], [28, 28], [0.0, 0.5], [5, 0], [40, 200])
+    ov.add_candidates([20], [28], extra_penalty=2.0)
+    assert list(ov.candidates) == [(0, 0), (20, 28), (200, 200)]
+    assert ov.candidates.extra_penalty[1] == 2.0
+    np.testing.assert_array_equal(ov.candidates.range_start, [0, 0, 0])
+
+
 def test_candidates_take_a_range_per_entry_or_one_for_all():
     c = Candidates(100, [10, 20], [15, 28], 0.0, [5, 12], [40, 60])
     np.testing.assert_array_equal(c.range_start, [0, 5, 12, 0])      # sentinels at the ends
@@ -1351,6 +1370,42 @@ def test_two_local_conditions_intersect_their_ranges():
     assert np.any(c.range_start[1:-1] > 0) and np.any(c.range_end[1:-1] < len(seq))
     bounded = (wide_hi < len(seq)) & ov.grid.edge_mask(100)
     assert bounded.any() and np.all(narrow_hi[bounded] == len(seq))
+
+
+def test_generated_candidates_keep_a_dearer_reading_that_widens_the_range():
+    """What a relaxed local version is for, besides bringing forbidden overlaps back: where
+    the main ceiling admits an overlap too, the looser one still buys a wider range, and
+    paying for it may be worth a segment to the assembly. Both offers are kept."""
+    seq = planted(copy_at=900)           # one copy, so tolerating it leaves nothing in reach
+    ov = Overlaps(seq, 20, 30, min_step=10)
+    condition = local(max_range=400, kmer=8, max_val=0)
+    ov.add_condition(condition)
+    strict = ov.generate_candidates(100)
+    assert strict.n_overlaps == ov.n_positions          # one reading each so far
+
+    condition.add_relaxed(max_val=1, extra_penalty=0.5)
+    both = ov.generate_candidates(100)
+    assert both.n_overlaps > ov.n_positions, "no overlap was read twice"
+
+    seen = {}
+    for i, (start, end) in enumerate(both):
+        seen.setdefault((start, end), []).append(i)
+    twice = [sorted(v, key=lambda i: both.extra_penalty[i]) for v in seen.values() if len(v) > 1]
+    assert twice
+    for cheap, dear in twice:
+        assert both.extra_penalty[cheap] < both.extra_penalty[dear]
+        # the only reason to keep the dearer one: it leaves the assembly more room
+        assert (both.range_start[dear] <= both.range_start[cheap]
+                and both.range_end[dear] >= both.range_end[cheap])
+        assert (both.range_start[dear] < both.range_start[cheap]
+                or both.range_end[dear] > both.range_end[cheap])
+    # and the cheap reading of such an overlap is the one the collapsed view reports
+    cheap = twice[0][0]
+    start, end = int(both.starts[cheap]), int(both.ends[cheap])
+    penalties, lo, hi = ov._penalties_and_ranges(100)
+    i, j = ov.grid.cell(start, end)
+    assert (penalties[i, j], lo[i, j], hi[i, j]) == (
+        both.extra_penalty[cheap], both.range_start[cheap], both.range_end[cheap])
 
 
 def test_a_local_condition_forbids_only_the_overlaps_whose_range_is_too_tight():
