@@ -1188,11 +1188,14 @@ def test_thinning_takes_penalties_within_the_rounding_as_equal():
     assert list(cands)[1:-1] == [(0, 7)] and cands.extra_penalty[1] == 0.0
 
 
-def test_chop_counts_a_segment_as_the_edge_price():
+def test_chop_counts_a_fragment_as_the_edge_price():
     assert EDGE_PRICE == 1.0
-    f = Fragmentor(random_seq(300, seed=2), 10, 15, 80, 120)
-    weights, _ = f._shortest_path(np.array([0, 100, 300]), np.array([0, 110, 300]), 80, 220)
-    assert weights[-1] == 2 * EDGE_PRICE  # two segments, no penalties
+    f = Fragmentor(random_seq(1000), **SEG)
+    f.add_condition(const(fill=1.0, max_val=0.5))  # rejects every overlap
+    f.add_candidates(MANUAL_STARTS, MANUAL_ENDS)
+    asm = f.chop()
+    # one segment per hand-added overlap plus the one closing the sequence, no penalties
+    assert len(asm) == 6 and asm.cost == 6 * EDGE_PRICE
 
 
 def test_add_relaxed_makes_the_candidates_stale():
@@ -1206,15 +1209,15 @@ def test_add_relaxed_makes_the_candidates_stale():
 
 
 @pytest.mark.parametrize("penalty,through_b", [(0.5, True), (1.5, False)])
-def test_shortest_path_weighs_penalties_against_extra_segments(penalty, through_b):
+def test_chop_weighs_penalties_against_extra_fragments(penalty, through_b):
     # 0 -> B -> end is 2 segments plus B's penalty; 0 -> A1 -> A2 -> end is 3 segments
-    starts = np.array([0, 90, 140, 190, 300])   # sentinel, A1, B, A2, sentinel
-    ends = np.array([0, 100, 150, 200, 300])
-    extra = np.array([0, 0, penalty, 0, 0])
-    weights, back = Fragmentor._shortest_path(starts, ends, 10, 160, extra)
-    path = Fragmentor._walk_back(back)
-    assert path == ([0, 2, 4] if through_b else [0, 1, 3, 4])
-    assert weights[-1] == (2 + penalty if through_b else 3)
+    f = Fragmentor(random_seq(300, seed=2), min_segment_overlap_len=5,
+                   max_segment_overlap_len=12, min_segment_len=40, max_segment_len=160)
+    f.add_condition(const(fill=1.0, max_val=0.5))  # rejects every generated overlap
+    f.add_candidates([90, 140, 190], [100, 150, 200], extra_penalty=[0.0, penalty, 0.0])
+    asm = f.chop()
+    assert asm.overlaps == ([(140, 150)] if through_b else [(90, 100), (190, 200)])
+    assert asm.cost == (2 + penalty if through_b else 3)
 
 
 def test_chop_bridges_a_gap_with_a_local_relaxation():
@@ -1535,3 +1538,187 @@ def test_plot_rows_draws_a_local_condition_beside_a_map_one(plt):
     assert axes[0].get_shared_x_axes().joined(axes[0], axes[1])
     local_only = ov.plot_rows("local")
     assert len(local_only) == 1 and local_only[0].get_title() == "local"
+
+
+# --------------------------------------------------------------------------- chop: two levels
+
+# segment overlaps every 170 bp and fragment overlaps every 55 bp, in a 1000 bp sequence
+TWO_LEVEL = dict(min_segment_overlap_len=20, max_segment_overlap_len=30,
+                 min_segment_len=300, max_segment_len=700,
+                 min_fragment_overlap_len=10, max_fragment_overlap_len=15,
+                 min_fragment_len=100, max_fragment_len=200)
+SEG_STARTS, SEG_ENDS = list(range(170, 900, 170)), list(range(190, 920, 170))
+FRAG_STARTS, FRAG_ENDS = list(range(55, 960, 55)), list(range(65, 970, 55))
+
+
+def two_level(seq_len=1000, **kwargs) -> Fragmentor:
+    """A Fragmentor whose only candidates are the hand-added ones on both levels."""
+    f = Fragmentor(random_seq(seq_len), **{**TWO_LEVEL, **kwargs})
+    for fragment in (False, True):
+        f.add_condition(const(fill=1.0, max_val=0.5), fragment=fragment)  # rejects everything
+    f.add_candidates(SEG_STARTS, SEG_ENDS)
+    f.add_candidates(FRAG_STARTS, FRAG_ENDS, fragment=True)
+    return f
+
+
+def check_assembly(asm, f) -> None:
+    """Every rule chop is supposed to have honoured, read back off the assembly."""
+    seq_len = len(f.seq)
+    min_edge, max_edge = f._edge_lengths
+    assert asm.segments[0][0] == 0 and asm.segments[-1][1] == seq_len
+    assert len(asm.overlaps) == len(asm.segments) - 1
+    groups = asm.fragments_by_segment
+    assert sum(len(g) for g in groups) == len(asm.fragments)
+    assert sum(len(g) - 1 for g in groups) == len(asm.fragment_overlaps)
+    for k, ((seg_start, seg_end), group) in enumerate(zip(asm.segments, groups)):
+        assert f.min_segment_len <= seg_end - seg_start <= f.max_segment_len
+        assert group[0][0] == seg_start and group[-1][1] == seg_end
+        if k:  # consecutive segments share the junction between them
+            assert asm.overlaps[k - 1] == (seg_start, asm.segments[k - 1][1])
+        for i, (start, end) in enumerate(group):
+            assert min_edge <= end - start <= max_edge
+            owed = ((f.segment_offset_left if i == 0 else 0)
+                    + (f.segment_offset_right if i == len(group) - 1 else 0)
+                    + (f.seq_offset_left if start == 0 else 0)
+                    + (f.seq_offset_right if end == seq_len else 0))
+            assert end - start + owed <= max_edge
+            if i:  # consecutive fragments share the junction between them
+                assert (start, group[i - 1][1]) in asm.fragment_overlaps
+
+
+def test_chop_cuts_segments_into_fragments():
+    f = two_level()
+    asm = f.chop()
+    check_assembly(asm, f)
+    assert len(asm.fragments) > len(asm.segments)
+    assert set(asm.overlaps) <= set(zip(SEG_STARTS, SEG_ENDS))
+    assert set(asm.fragment_overlaps) <= set(zip(FRAG_STARTS, FRAG_ENDS))
+    assert asm.cost == len(asm.fragments) * EDGE_PRICE
+
+
+def test_chop_without_fragments_cuts_each_segment_in_one_piece():
+    f = Fragmentor(random_seq(1000), **SEG)
+    f.add_condition(const(fill=1.0, max_val=0.5))
+    f.add_candidates(MANUAL_STARTS, MANUAL_ENDS)
+    asm = f.chop()
+    check_assembly(asm, f)
+    assert asm.fragments == asm.segments and asm.fragment_overlaps == []
+    assert asm.fragments_by_segment == [[s] for s in asm.segments]
+
+
+def test_a_segment_overlap_only_ever_joins_two_segments():
+    # the fragment junctions are the fragment level's, never a segment overlap used inside
+    asm = two_level().chop()
+    assert not set(asm.fragment_overlaps) & set(zip(SEG_STARTS, SEG_ENDS))
+
+
+def test_chop_keeps_a_segment_inside_the_range_of_every_overlap_it_holds():
+    f = two_level()
+    # each fragment overlap is only usable in the 700 bp around itself, so the segment
+    # holding it -- not just the fragment -- has to fit in that stretch
+    lo = {s: max(s - 350, 0) for s in FRAG_STARTS}
+    hi = {e: min(e + 350, 1000) for e in FRAG_ENDS}
+    f.add_candidates(FRAG_STARTS, FRAG_ENDS, range_start=list(lo.values()),
+                     range_end=list(hi.values()), fragment=True)
+    asm = f.chop()
+    check_assembly(asm, f)
+    assert asm.fragment_overlaps  # the ranges are met by using them, not by avoiding them
+    for (seg_start, seg_end), group in zip(asm.segments, asm.fragments_by_segment):
+        for (start, _), (_, end) in zip(group[1:], group):
+            assert lo[start] <= seg_start and seg_end <= hi[end]
+
+
+def test_chop_refuses_an_overlap_whose_range_is_narrower_than_a_segment():
+    f = two_level()
+    f.add_candidates(FRAG_STARTS, FRAG_ENDS, range_start=[s - 50 for s in FRAG_STARTS],
+                     range_end=[e + 50 for e in FRAG_ENDS], fragment=True)
+    # no segment fits in 100 bp + the overlap, so no fragment junction is usable at all,
+    # and the segment overlaps alone are too far apart for a fragment to bridge
+    with pytest.raises(NoAssemblyError):
+        f.chop()
+
+
+@pytest.mark.parametrize("offsets", [
+    dict(segment_offset_left=40),
+    dict(segment_offset_right=40),
+    dict(seq_offset_left=30, seq_offset_right=30),
+    dict(segment_offset_left=25, segment_offset_right=25, seq_offset_left=20,
+         seq_offset_right=20),
+])
+def test_chop_reserves_the_offsets_inside_the_fragments(offsets):
+    plain = two_level().chop()
+    f = two_level(**offsets)
+    asm = f.chop()
+    check_assembly(asm, f)
+    # the offsets only take room away, so they can never buy a cheaper assembly
+    assert asm.cost >= plain.cost
+
+
+def test_the_offsets_are_not_part_of_the_sequence():
+    # they shorten the fragments that pay them, they do not shift any coordinate
+    plain, offset = two_level().chop(), two_level(segment_offset_right=60).chop()
+    assert plain.segments[0][0] == offset.segments[0][0] == 0
+    assert plain.segments[-1][1] == offset.segments[-1][1] == 1000
+
+
+def test_offsets_default_to_zero():
+    f = Fragmentor(random_seq(300), **SEG)
+    assert (f.segment_offset_left, f.segment_offset_right) == (0, 0)
+    assert (f.seq_offset_left, f.seq_offset_right) == (0, 0)
+
+
+@pytest.mark.parametrize("name", ["segment_offset_left", "segment_offset_right",
+                                  "seq_offset_left", "seq_offset_right"])
+def test_a_negative_offset_is_refused(name):
+    with pytest.raises(ValueError, match="must be non-negative"):
+        Fragmentor(random_seq(300), **SEG, **{name: -1})
+
+
+@pytest.mark.parametrize("name", ["segment_offset_left", "seq_offset_right"])
+def test_a_fractional_offset_is_refused(name):
+    with pytest.raises(TypeError, match="must be a non-negative int"):
+        Fragmentor(random_seq(300), **SEG, **{name: 1.5})
+
+
+@pytest.mark.parametrize("offsets", [
+    dict(segment_offset_left=60, seq_offset_left=50),
+    dict(segment_offset_right=101),
+])
+def test_offsets_that_leave_no_room_for_an_edge_fragment_are_refused(offsets):
+    # SEG has no fragment level, so the edge is a segment of 100-200 bp
+    with pytest.raises(ValueError, match="leave no room in a segment"):
+        Fragmentor(random_seq(300), **SEG, **offsets)
+
+
+def test_the_offsets_are_measured_against_the_fragments_not_the_segments():
+    # 180 bp of offset fits in a 300-700 bp segment but not in a 100-200 bp fragment
+    with pytest.raises(ValueError, match="leave no room in a fragment"):
+        two_level(segment_offset_left=90, seq_offset_left=90)
+
+
+def test_merged_candidates_pool_both_levels_under_one_pair_of_sentinels():
+    f = two_level()
+    f.generate_candidates()
+    f.generate_candidates(fragment=True)
+    nodes = f._merged_candidates()
+    assert np.all(np.diff(nodes.starts) >= 0)
+    assert (nodes.starts[0], nodes.ends[0]) == (0, 0)
+    assert (nodes.starts[-1], nodes.ends[-1]) == (1000, 1000)
+    assert nodes.junction[0] and nodes.junction[-1]
+    assert nodes.junction.sum() == len(SEG_STARTS) + 2
+    assert len(nodes.starts) == len(SEG_STARTS) + len(FRAG_STARTS) + 2
+
+
+def test_chop_reports_a_sequence_end_it_cannot_close_a_segment_on():
+    # the last segment overlap leaves 180 bp to the end, too little for a final segment,
+    # and skipping it would make that segment 800 bp, too much; the fragment overlaps
+    # still carry the chain to the last of them, so there is no gap to point at
+    f = Fragmentor(random_seq(1200), **TWO_LEVEL)
+    for fragment in (False, True):
+        f.add_condition(const(fill=1.0, max_val=0.5), fragment=fragment)
+    f.add_candidates([400, 1000], [420, 1020])
+    starts = list(range(55, 1160, 55))
+    f.add_candidates(starts, [s + 10 for s in starts], fragment=True)
+    with pytest.raises(NoAssemblyError, match="closes the final segment") as e:
+        f.chop()
+    assert "of 1200" in str(e.value) and "300-700 bp long" in str(e.value)

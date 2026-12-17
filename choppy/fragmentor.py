@@ -6,7 +6,7 @@ import warnings
 import numpy as np
 from choppy.constraints import Condition, MapStore, OverlapGrid, _cheapest, check_seq
 
-# what one segment (an edge of the path) costs in chop: the unit every penalty is counted in
+# what one fragment (an edge of the path) costs in chop: the unit every penalty is counted in
 EDGE_PRICE = 1.0
 # the generated penalties are rounded to this many decimals before thinning, so overlaps
 # that differ by less than that count as equally good and thinning keeps the ones by position
@@ -635,12 +635,111 @@ class Overlaps:
 
 @dataclass
 class Assembly:
-    """One cut of the sequence: the chosen overlaps and the segments between them."""
+    """One cut of the sequence: the segments, the fragments they are built from, and the
+    overlaps joining both.
+
+    Segments and fragments are (start, end) spans of the sequence. Consecutive pieces share
+    the overlap between them, so a piece runs from the start of the overlap opening it to
+    the end of the one closing it: segments[k][1] > segments[k + 1][0], and the fragments
+    of a segment do the same inside it. The first piece starts at 0 and the last ends at
+    seq_len.
+
+    overlaps are the junctions between segments and fragment_overlaps the junctions inside
+    them, in order; between them they are every overlap the assembly uses, so there is one
+    fewer segment junction than segments and, per segment, one fewer fragment junction than
+    fragments. Without a fragment level each segment is a single fragment: fragments
+    mirrors segments and fragment_overlaps is empty.
+
+    cost is what the search paid for it (see Fragmentor.chop).
+    """
     segments: list[tuple[int, int]]
     overlaps: list[tuple[int, int]]
+    fragments: list[tuple[int, int]]
+    fragment_overlaps: list[tuple[int, int]]
+    cost: float = 0.0
 
     def __len__(self) -> int:
+        """The number of segments."""
         return len(self.segments)
+
+    @property
+    def fragments_by_segment(self) -> list[list[tuple[int, int]]]:
+        """The fragments grouped by the segment they build, one list per segment.
+
+        The fragments of a segment are the ones ending at or before its end; the next
+        segment's first fragment reaches past it, because the two share only the junction
+        overlap, which that fragment runs beyond.
+        """
+        groups, k = [], 0
+        for _, end in self.segments:
+            group = []
+            while k < len(self.fragments) and self.fragments[k][1] <= end:
+                group.append(self.fragments[k])
+                k += 1
+            groups.append(group)
+        return groups
+
+
+class _Nodes(NamedTuple):
+    """The vertices of chop's search: both levels' candidate overlaps in one set of
+    parallel arrays, sorted by start then end (see Fragmentor._merged_candidates).
+
+    junction says whether the overlap may join two segments -- whether it came from the
+    segment level. The rest are the fields of Candidates, as that level left them.
+    """
+    starts: np.ndarray
+    ends: np.ndarray
+    extra_penalty: np.ndarray
+    range_start: np.ndarray
+    range_end: np.ndarray
+    junction: np.ndarray
+
+
+def _add_state(states: dict, node_end: int, new_state: tuple[int, int], new_weight: float,
+               pred_node: int, pred_state: tuple[int, int] | None,
+               min_segment_len: int) -> bool:
+    """Offer new_state to a vertex's states, keeping only the ones still worth having.
+
+    The states of a vertex are a Pareto front, not one best entry: a dearer state that
+    reaches further, or whose segment started later, can still be the only one that gets
+    past what comes next. new_state is dropped when a state already there stands in for it,
+    and otherwise stored, and the states it stands in for are dropped. Returns whether it
+    was kept.
+
+    A state (seg_start, reach) (see Fragmentor._search) stands in for another at an overlap
+    ending at node_end when it is no dearer and at least as free in both:
+
+    reach  it reaches at least as far, so every overlap the other can still take, it can
+      take too.
+    seg_start  its segment started no earlier, so it has at least as much room left before
+      max_segment_len. A later start is harder to close, though, needing min_segment_len
+      from further along -- unless the segment is already long enough to close here, and so
+      at every vertex after this one, since those only end later.
+
+    A later start also costs segment_offset_left where an earlier one pays nothing, on the
+    fragment that opens a segment. That cannot bite: it is paid only when the segment opened
+    on this very overlap, and then seg_start is the overlap's own start, so closing here
+    would need the overlap itself to be min_segment_len long and the test above fails.
+
+    The two tests are written out rather than factored into a predicate: this is the
+    innermost thing the search does, millions of times over, and most calls end on the
+    first comparison of the first state.
+    """
+    new_start, new_reach = new_state
+    dominated = []
+    for state, entry in states.items():
+        weight = entry[0]
+        seg_start, reach = state
+        if (weight <= new_weight and reach >= new_reach and seg_start >= new_start
+                and (seg_start == new_start or node_end - seg_start >= min_segment_len)):
+            return False
+        if (new_weight <= weight and new_reach >= reach and new_start >= seg_start
+                and (new_start == seg_start or node_end - new_start >= min_segment_len)):
+            dominated.append(state)
+    for state in dominated:
+        del states[state]
+    states[new_state] = (new_weight, pred_node, pred_state)
+    return True
 
 
 @dataclass
@@ -657,6 +756,16 @@ class Fragmentor:
     # what both levels start with; each level's can be changed later on its own
     # (segment_overlaps.min_step, fragment_overlaps.min_step), and this one does not follow
     min_step: int | None = None
+
+    # Room reserved inside the fragments at the two ends of a segment and at the two ends of
+    # the sequence, for whatever is added there once the pieces are ordered (vector arms,
+    # cut sites). It is not part of the sequence, so it does not move any coordinate: it is
+    # length the fragment has to give up, counted against max_fragment_len only (see chop),
+    # and the two add up in the fragment that ends the sequence as well as a segment.
+    segment_offset_left: int = 0
+    segment_offset_right: int = 0
+    seq_offset_left: int = 0
+    seq_offset_right: int = 0
 
     grid: OverlapGrid = field(init=False, repr=False)  # spans the overlap lengths of both levels
     maps: MapStore = field(init=False, repr=False)     # shared by both levels
@@ -722,6 +831,44 @@ class Fragmentor:
                                           self.min_step, maps=self.maps) if self.use_fragments else None
         self.segment_overlaps = Overlaps(self.seq, min_segment_overlap_len, max_segment_overlap_len,
                                          self.min_step, maps=self.maps)
+        self._check_offsets()
+
+    def _check_offsets(self) -> None:
+        """Validate the four offsets: whole numbers of bases, and small enough to leave a
+        fragment at each end of the sequence.
+
+        Every assembly has a fragment that opens the sequence and one that closes it, and
+        each of those pays its segment offset and its sequence offset at once. A shortest
+        fragment that cannot pay them has no assembly to belong to, whatever the overlaps
+        look like, so that is refused here rather than reported as a dead end later.
+        """
+        offsets = {
+            "segment_offset_left": self.segment_offset_left,
+            "segment_offset_right": self.segment_offset_right,
+            "seq_offset_left": self.seq_offset_left,
+            "seq_offset_right": self.seq_offset_right,
+        }
+        for name, value in offsets.items():
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise TypeError(f"{name} must be a non-negative int, got {value!r}")
+            if value < 0:
+                raise ValueError(f"{name} must be non-negative, got {value}")
+            setattr(self, name, int(value))
+
+        min_edge_len, max_edge_len = self._edge_lengths
+        piece = "fragment" if self.use_fragments else "segment"
+        for side, segment_offset, seq_offset in (
+            ("left", self.segment_offset_left, self.seq_offset_left),
+            ("right", self.segment_offset_right, self.seq_offset_right),
+        ):
+            needed = min_edge_len + segment_offset + seq_offset
+            if needed > max_edge_len:
+                raise ValueError(
+                    f"segment_offset_{side} ({segment_offset}) and seq_offset_{side} "
+                    f"({seq_offset}) leave no room in a {piece}: the one at the {side} end of "
+                    f"the sequence pays both, so it needs {needed} bp of the "
+                    f"max_{piece}_len ({max_edge_len}) before a single base of sequence"
+                )
 
     def _warn_unused_lengths(self, ranges: list[tuple[int, int]]) -> None:
         """Warn when the shared grid is mostly overlap lengths no level uses.
@@ -825,6 +972,15 @@ class Fragmentor:
             return self.min_fragment_len, self.max_fragment_len
         return self.min_segment_len, self.max_segment_len
 
+    @property
+    def _edge_lengths(self) -> tuple[int, int]:
+        """min_len and max_len of one edge of the search, which is one fragment.
+
+        Without a fragment level a segment is cut in one piece, so the segment lengths are
+        the edge lengths and chop's two levels collapse into the one it had before.
+        """
+        return self._lengths(self.use_fragments)
+
     def generate_candidates(self, fragment: bool = False) -> Candidates:
         """Generate the level's candidates afresh, whether or not they are stale.
 
@@ -925,98 +1081,227 @@ class Fragmentor:
                              show=show, a=a, b=b, row_height=row_height,
                              max_span=self.max_segment_len)
 
-    def chop(self) -> Assembly:
-        """Cut the sequence into segments at candidate overlaps, at the lowest cost.
+    def _merged_candidates(self) -> _Nodes:
+        """Both levels' candidates as the vertices of the search, sorted by start then end.
 
-        The cost is EDGE_PRICE (1) per segment plus the extra_penalty of every overlap
-        used, so with no penalties it is the fewest segments, and a penalty of p is worth p
-        extra segments: an overlap that passes a constraint only relaxed, or lies off an
-        objective's optimum, is used when avoiding it would cost more than that.
+        The two levels are pooled because one chain of overlaps has to carry both: a
+        segment junction closes a segment and opens the next, a fragment junction sits
+        inside one, and the search picks between them position by position. Which level a
+        vertex came from is all that is kept of the distinction, as junction.
+
+        The sentinels are the segment level's pair, since they bound segments as well as
+        fragments; the fragment level's copies of them are dropped. An overlap that is a
+        candidate on both levels stays two vertices, one of each kind, with each level's
+        own penalty and range.
+
+        Stale candidates are regenerated first, on either level.
+        """
+        seg = self._current_candidates(fragment=False)
+        columns = [seg.starts, seg.ends, seg.extra_penalty, seg.range_start, seg.range_end]
+        junction = np.ones(len(seg), dtype=bool)
+        if self.use_fragments:
+            frag = self._current_candidates(fragment=True)
+            inner = slice(1, -1)  # without the sentinels, which the segment level brings
+            columns = [np.concatenate((own, theirs[inner])) for own, theirs in zip(
+                columns, (frag.starts, frag.ends, frag.extra_penalty,
+                          frag.range_start, frag.range_end))]
+            junction = np.concatenate((junction, np.zeros(frag.n_overlaps, dtype=bool)))
+
+        # (0, 0) is the smallest pair and (seq_len, seq_len) the largest, so the sentinels
+        # stay first and last; among equal pairs the segment level's vertex comes first
+        order = np.lexsort((columns[1], columns[0]))
+        return _Nodes(*(column[order] for column in columns), junction[order])
+
+    def _search(self, nodes: _Nodes) -> list[dict]:
+        """The cheapest way to reach every state of every candidate overlap.
+
+        One sweep forward over the vertices, which are sorted by start, with every edge
+        running forward, so a vertex is settled before it is used. An edge from i to j is
+        one fragment, [start_i, end_j): it has to be within the edge lengths (see
+        _edge_lengths), and the two overlaps it holds must not meet (end_i <= start_j), or
+        the fragment would be shorter than the pieces it is supposed to be joined by. It
+        carries EDGE_PRICE plus the extra_penalty of overlap j.
+
+        A vertex alone does not say where the segment it belongs to began, which is what
+        decides whether a segment may be closed on it and how far it may still reach. So a
+        vertex carries states, each (seg_start, reach):
+
+          seg_start  the start of the overlap that opened the current segment,
+          reach      how far that segment may extend: the lowest range_end of the overlaps
+                     it holds so far.
+
+        Reaching j from a state of i either closes the segment, which only a segment
+        junction can do, or continues it, which only a fragment junction can do. Either way
+        overlap j has to keep the whole segment usable -- range_start_j <= seg_start and
+        end_j <= reach, the range being the stretch a piece using the overlap must lie in
+        (see Candidates) -- and the segment may not grow past max_segment_len. Closing it
+        also needs min_segment_len, and leaves the state (start_j, range_end_j), the new
+        segment starting on the junction; continuing it keeps seg_start and narrows reach.
+
+        The offsets are room the fragment gives up rather than sequence, so they are
+        checked against the longest edge only: the fragment that closes a segment pays
+        segment_offset_right, the one that opens it segment_offset_left, and the ones at
+        the sequence edges pay the seq offsets on top (see Fragmentor).
+
+        Returns one dict per vertex, mapping state to (weight, predecessor vertex,
+        predecessor state); the one of the end sentinel is empty when no assembly spans the
+        sequence.
+        """
+        # as Python lists: the sweep reads one cell at a time, and unboxing a numpy scalar
+        # on every read costs several times what the comparison it feeds does
+        starts, ends = nodes.starts.tolist(), nodes.ends.tolist()
+        penalty, junction = nodes.extra_penalty.tolist(), nodes.junction.tolist()
+        range_start, range_end = nodes.range_start.tolist(), nodes.range_end.tolist()
+        min_edge_len, max_edge_len = self._edge_lengths
+        min_segment_len, max_segment_len = self.min_segment_len, self.max_segment_len
+        offset_left, offset_right = self.segment_offset_left, self.segment_offset_right
+
+        n = len(starts)
+        last = n - 1
+        states: list[dict] = [{} for _ in range(n)]
+        # the sequence opens a segment at 0, bounded by nothing until an overlap bounds it
+        states[0][(0, self.seq_len)] = (0.0, -1, None)
+
+        for i in range(n):
+            here = states[i]
+            if not here:
+                continue
+            opened, closed = starts[i], ends[i]
+            # starts are sorted, so the window runs from the first overlap this one does not
+            # run into to the last one within a fragment's reach
+            begin = int(np.searchsorted(nodes.starts, closed, side="left"))
+            stop = int(np.searchsorted(nodes.starts, opened + max_edge_len, side="right"))
+            for j in range(max(i + 1, begin), stop):
+                start_j, end_j = starts[j], ends[j]
+                length = end_j - opened
+                if length < min_edge_len or length > max_edge_len:
+                    continue
+                closes = junction[j]
+                # what this fragment owes whatever its ends carry, before any sequence
+                reserved = offset_right if closes else 0
+                if i == 0:
+                    reserved += self.seq_offset_left
+                if j == last:
+                    reserved += self.seq_offset_right
+                lo_j, hi_j = range_start[j], range_end[j]
+                price = EDGE_PRICE + penalty[j]
+
+                for state, (weight, _, _) in here.items():
+                    seg_start, reach = state
+                    if lo_j > seg_start or end_j > reach:
+                        continue  # overlap j does not keep this segment usable
+                    seg_len = end_j - seg_start
+                    if seg_len > max_segment_len:
+                        continue
+                    owed = reserved + (offset_left if seg_start == opened else 0)
+                    if length + owed > max_edge_len:
+                        continue
+                    if closes:
+                        if seg_len < min_segment_len:
+                            continue
+                        new_state = (start_j, hi_j)
+                    else:
+                        new_state = (seg_start, hi_j if hi_j < reach else reach)
+                    _add_state(states[j], end_j, new_state, weight + price, i, state,
+                               min_segment_len)
+        return states
+
+    @staticmethod
+    def _best_path(states: list[dict]) -> list[tuple[int, tuple[int, int]]]:
+        """The cheapest chain of (vertex, state) reaching the end sentinel, in order."""
+        node = len(states) - 1
+        state = min(states[node], key=lambda s: states[node][s][0])
+        path = []
+        while node != -1:
+            path.append((node, state))
+            _, node, state = states[node][state]
+        return path[::-1]
+
+    def _assemble(self, nodes: _Nodes, states: list[dict]) -> Assembly:
+        """The cheapest path as an Assembly (see _search and _best_path).
+
+        The segments are read off the junctions on the path: a segment overlap is reached
+        only by closing a segment, and closing one opens the next, so the junctions are
+        exactly the segment boundaries, the two sentinels included.
+        """
+        path = self._best_path(states)
+        cost = states[path[-1][0]][path[-1][1]][0]
+        nodes_on_path = [node for node, _ in path]
+        starts, ends = nodes.starts, nodes.ends
+
+        def span(opening: int, closing: int) -> tuple[int, int]:
+            return int(starts[opening]), int(ends[closing])
+
+        boundaries = [k for k, node in enumerate(nodes_on_path) if nodes.junction[node]]
+        inner = sorted(set(range(1, len(path) - 1)) - set(boundaries))
+        return Assembly(
+            segments=[span(nodes_on_path[a], nodes_on_path[b])
+                      for a, b in zip(boundaries, boundaries[1:])],
+            overlaps=[span(nodes_on_path[k], nodes_on_path[k]) for k in boundaries[1:-1]],
+            fragments=[span(a, b) for a, b in zip(nodes_on_path, nodes_on_path[1:])],
+            fragment_overlaps=[span(nodes_on_path[k], nodes_on_path[k]) for k in inner],
+            cost=float(cost),
+        )
+
+    def chop(self) -> Assembly:
+        """Cut the sequence into segments, and each segment into fragments, at candidate
+        overlaps, at the lowest cost.
+
+        The cost is EDGE_PRICE (1) per fragment plus the extra_penalty of every overlap
+        used, so with no penalties it is the fewest fragments, and a penalty of p is worth
+        p extra fragments: an overlap that passes a constraint only relaxed, or lies off an
+        objective's optimum, is used when avoiding it would cost more than that. Nothing
+        prices a segment on its own yet, but the offsets do push towards fewer of them: the
+        fragments at a segment's ends have to give up room for what is added there, so an
+        extra segment can cost an extra fragment.
+
+        The pieces are cut under every rule both levels carry: the fragment lengths, the
+        segment lengths, the offsets, and the range each overlap leaves the segment it sits
+        in (see _search). Without a fragment level every segment is cut in one piece and
+        the fragment lengths are the segment lengths, so the same search serves both cases.
 
         Candidates that are missing or stale are (re)generated first, on both levels.
         """
         self.gap_check(fragment=False)
-        if self.fragment_overlaps is not None:
+        if self.use_fragments:
             self.gap_check(fragment=True)
 
-        c = self.segment_overlaps.candidates
-        starts, ends = c.starts, c.ends
+        nodes = self._merged_candidates()
+        states = self._search(nodes)
+        if not states[-1]:
+            raise NoAssemblyError(self._why_stuck(nodes, states))
+        return self._assemble(nodes, states)
 
-        weights, back = self._shortest_path(starts, ends, self.min_segment_len, self.max_segment_len,
-                                            c.extra_penalty)
-        if not np.isfinite(weights[-1]):
-            raise NoAssemblyError(self._why_stuck(starts, ends, weights))
-
-        path = self._walk_back(back)
-        return Assembly(
-            segments=[(int(starts[i]), int(ends[j])) for i, j in zip(path, path[1:])],
-            overlaps=[(int(starts[i]), int(ends[i])) for i in path[1:-1]],
-        )
-
-    @staticmethod
-    def _shortest_path(starts: np.ndarray, ends: np.ndarray, min_len: int, max_len: int,
-                       extra_penalty: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """Cheapest path over the overlaps, each edge one segment.
-
-        The overlaps are sorted by start and every edge runs forward, so one sweep in that
-        order settles each vertex before it is used. An edge from i to j is the segment
-        [start_i, end_j); it carries weight EDGE_PRICE plus the extra_penalty of overlap j (0 for
-        the end sentinel), so a path costs its segments plus the penalties of the overlaps
-        it uses, and without penalties a shortest path is a shortest assembly.
-
-        Each vertex relaxes its whole window at once. Starts are sorted, so the window ends
-        at the first start out of segment reach, and the segment length is then checked
-        against both bounds per candidate.
-        """
-        n = len(starts)
-        if extra_penalty is None:
-            extra_penalty = np.zeros(n)
-        weights = np.full(n, np.inf)
-        back = np.full(n, -1, dtype=np.int64)
-        weights[0] = 0.0
-
-        for i in range(n):
-            if not np.isfinite(weights[i]):
-                continue
-            opened = starts[i]
-            stop = int(np.searchsorted(starts, opened + max_len, side="right"))
-            if stop <= i + 1:
-                continue
-
-            window = slice(i + 1, stop)
-            length = ends[window] - opened
-            weight = weights[i] + EDGE_PRICE + extra_penalty[window]
-            better = (length >= min_len) & (length <= max_len) & (weight < weights[window])
-
-            improved = np.flatnonzero(better)
-            weights[improved + i + 1] = weight[improved]
-            back[improved + i + 1] = i
-
-        return weights, back
-
-    @staticmethod
-    def _walk_back(back: np.ndarray) -> list[int]:
-        path = [len(back) - 1]
-        while back[path[-1]] != -1:
-            path.append(int(back[path[-1]]))
-        return path[::-1]
-
-    def _why_stuck(self, starts: np.ndarray, ends: np.ndarray, weights: np.ndarray) -> str:
+    def _why_stuck(self, nodes: _Nodes, states: list[dict]) -> str:
         """Report where the chain of overlaps ran out."""
-        n_candidates = len(starts) - 2
+        n_candidates = len(nodes.starts) - 2
         if n_candidates == 0:
             return ("No candidate overlaps at all: every potential overlap was rejected by the "
                     "constraints. Loosen the thresholds or widen the overlap length range.")
 
-        reached = np.flatnonzero(np.isfinite(weights))
-        frontier = int(ends[reached].max())
-        after = starts[1:-1][starts[1:-1] > frontier]
-        nearest = int(after.min()) if after.size else self.seq_len
+        reached = np.flatnonzero(np.fromiter((bool(s) for s in states), dtype=bool, count=len(states)))
+        frontier = int(nodes.ends[reached].max())
+        min_edge_len, max_edge_len = self._edge_lengths
+        piece = "fragment" if self.use_fragments else "segment"
+        where = (f"{n_candidates} candidate overlaps, the chain reaches position {frontier} "
+                 f"of {self.seq_len}")
 
+        after = nodes.starts[1:-1][nodes.starts[1:-1] > frontier]
+        if after.size:
+            nearest = int(after.min())
+            return (
+                f"No assembly spans the sequence. {where} and stops there: the next usable "
+                f"overlap starts at {nearest}, {nearest - frontier} bp further on, which no "
+                f"{piece} of {min_edge_len}-{max_edge_len} bp can bridge."
+            )
+        closing_offset = self.segment_offset_right + self.seq_offset_right
         return (
-            f"No assembly spans the sequence. {n_candidates} candidate overlaps, "
-            f"the chain reaches position {frontier} of {self.seq_len} and stops there: "
-            f"the next usable overlap starts at {nearest}, "
-            f"{nearest - frontier} bp further on, which no segment of "
-            f"{self.min_segment_len}-{self.max_segment_len} bp can bridge."
+            f"No assembly spans the sequence. {where}, past the last candidate overlap, but "
+            f"no chain closes the final segment on the end of the sequence. That last "
+            f"segment has to end on a segment overlap, be "
+            f"{self.min_segment_len}-{self.max_segment_len} bp long, stay inside the range "
+            f"of every overlap it holds, and close with a {piece} of "
+            f"{min_edge_len}-{max_edge_len} bp that still gives up {closing_offset} bp of "
+            f"offset. Add candidate segment overlaps near the end, widen the segment "
+            f"lengths, or lower the right-hand offsets."
         )
